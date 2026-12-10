@@ -1,1085 +1,1361 @@
---[[
-    VANTA | Blox Fruits Lag Killer  (audited build v2)
-    Executor : Delta (PC / Mobile)
-    Game     : Blox Fruits
-    Modes    : Balanced / Aggressive / PvP Clarity / Selective / Restore
-    All changes are client-side only.
---]]
 
---=====================================================================
--- SERVICES
---=====================================================================
-local Players          = game:GetService("Players")
-local Workspace        = game:GetService("Workspace")
-local Lighting         = game:GetService("Lighting")
-local RunService       = game:GetService("RunService")
-local TweenService     = game:GetService("TweenService")
+--[[
+========================================================
+             OBSIDIAN DELTA v2.2
+       Adaptive Performance & Network Monitor
+========================================================
+
+Features:
+- Balanced / Strong / Maximum profiles
+- Gradual workspace optimization
+- FPS and frame-time monitoring
+- Roblox ping monitoring (when available)
+- Lag spike detection
+- Public server finder
+- Network Saver for script HTTP activity
+- Dark draggable mobile-friendly UI
+- Restore original properties
+
+Important:
+This script cannot increase ISP bandwidth or force
+a lower ping. It can monitor connection quality and
+search public servers, but cannot guarantee the
+lowest-latency server.
+
+Not runtime-tested in Delta.
+========================================================
+]]
+
+--======================================================
+-- 1. SERVICES
+--======================================================
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local Workspace = game:GetService("Workspace")
+local Lighting = game:GetService("Lighting")
+local HttpService = game:GetService("HttpService")
+local TeleportService = game:GetService("TeleportService")
 local UserInputService = game:GetService("UserInputService")
+local Stats = game:GetService("Stats")
 
 local LocalPlayer = Players.LocalPlayer
 
---=====================================================================
--- STATE
---=====================================================================
-local originalProps   = setmetatable({}, { __mode = "k" })
-local originalQuality = nil
-local optimizedCount  = 0
-local currentOpts     = nil
-local currentMode     = "none"
-local connections     = {}
-local statusLabel, statsLabel
-local Window, windowGui, toggleGui, toggleBtn
-local isWindowVisible = true
-local toggleRefs      = {}
-local suppressToggleCallbacks = false
+--======================================================
+-- 2. CONFIGURATION
+--======================================================
 
---=====================================================================
--- OPTIONS
---=====================================================================
-local function newOptions()
-    return {
-        particles          = true,
-        textures           = false,
-        materials          = false,
-        meshTextures       = false,
-        lighting           = true,
-        postFX             = true,
-        atmosphere         = true,
-        terrain            = false,
-        water              = false,
-        clouds             = false,
-        lights             = false,
-        surfaceGuis        = false,
-        otherAccessories   = false,
-        realtime           = true,
-        qualityLevel       = false,
-        animatorThrottling = false,
-        characterFX        = true,
-        skipLocalCharacter = true,
+local CONFIG = {
+    Version = "2.2",
+
+    BatchSize = 35,
+    FPSInterval = 0.5,
+    AdaptiveInterval = 4,
+
+    ServerPages = 5,
+    ServerPageSize = 25,
+    ServerDelay = 0.5,
+
+    SaverPages = 2,
+    SaverDelay = 1.0,
+
+    PingInterval = 1,
+    LagSpikeThreshold = 180,
+
+    Colors = {
+        Background = Color3.fromRGB(9, 10, 13),
+        Panel = Color3.fromRGB(17, 19, 24),
+        Secondary = Color3.fromRGB(26, 29, 35),
+        Accent = Color3.fromRGB(190, 190, 200),
+        White = Color3.fromRGB(240, 240, 245),
+        Muted = Color3.fromRGB(125, 130, 140),
+        Green = Color3.fromRGB(90, 200, 135),
+        Red = Color3.fromRGB(220, 90, 90),
+        Yellow = Color3.fromRGB(225, 185, 90),
     }
+}
+
+--======================================================
+-- 3. STATE
+--======================================================
+
+local State = {
+    Running = true,
+
+    Enabled = false,
+    Adaptive = true,
+    Monitor = true,
+    NetworkSaver = false,
+
+    Mode = "BALANCED",
+
+    FPS = 0,
+    FrameTime = 0,
+
+    Ping = nil,
+    PingStatus = "READING",
+    LagSpike = false,
+
+    Scanned = 0,
+    Optimized = 0,
+
+    Queue = {},
+    QueueIndex = 1,
+
+    Tracked = {},
+    Ledger = {},
+
+    Connections = {},
+
+    LastServerMessage = "READY",
+}
+
+local Profiles = {
+    BALANCED = {
+        GlobalShadows = false,
+        PartShadows = false,
+        ParticleMultiplier = 0.65,
+        DisableEffects = false,
+        HideTextures = false,
+    },
+
+    STRONG = {
+        GlobalShadows = false,
+        PartShadows = false,
+        ParticleMultiplier = 0.30,
+        DisableEffects = true,
+        HideTextures = false,
+    },
+
+    MAXIMUM = {
+        GlobalShadows = false,
+        PartShadows = false,
+        ParticleMultiplier = 0,
+        DisableEffects = true,
+        HideTextures = true,
+    }
+}
+
+--======================================================
+-- 4. SAFE PROPERTY MANAGER
+--======================================================
+
+local function safeGet(object, property)
+    local ok, value = pcall(function()
+        return object[property]
+    end)
+
+    if ok then
+        return value
+    end
+
+    return nil
 end
 
---=====================================================================
--- VALIDITY
---=====================================================================
-local function canTouch(inst)
-    if not inst then return false end
-    if inst == Workspace or inst == game then return true end
-    local ok, parent = pcall(function() return inst.Parent end)
-    if not ok or parent == nil then return false end
-    local ok2, desc = pcall(function() return inst:IsDescendantOf(game) end)
-    return ok2 and desc == true
+local function safeSet(object, property, value)
+    return pcall(function()
+        object[property] = value
+    end)
 end
 
---=====================================================================
--- PROPERTY STORE / RESTORE
---=====================================================================
-local function setProp(inst, prop, value, hidden)
-    if not canTouch(inst) then return end
+local function remember(object, property)
+    State.Ledger[object] = State.Ledger[object] or {}
 
-    local ok, current = pcall(function() return inst[prop] end)
-    if not ok then return end
+    if State.Ledger[object][property] == nil then
+        local original = safeGet(object, property)
 
-    originalProps[inst] = originalProps[inst] or {}
-    if originalProps[inst][prop] == nil then
-        originalProps[inst][prop] = {
-            has    = true,
-            value  = current,
-            hidden = hidden or false,
-        }
+        if original ~= nil then
+            State.Ledger[object][property] = original
+        end
     end
-    if current == value then return end
+end
 
-    local success
-    if hidden and sethiddenproperty then
-        success = pcall(function() sethiddenproperty(inst, prop, value) end)
-    else
-        success = pcall(function() inst[prop] = value end)
+local function change(object, property, value)
+    remember(object, property)
+    safeSet(object, property, value)
+end
+
+local function restoreObject(object)
+    local saved = State.Ledger[object]
+
+    if not saved then
+        return
     end
-    if success then
-        optimizedCount = optimizedCount + 1
+
+    for property, original in pairs(saved) do
+        safeSet(object, property, original)
     end
+
+    State.Ledger[object] = nil
 end
 
 local function restoreAll()
-    local failed = {}
-
-    for inst, props in pairs(originalProps) do
-        if canTouch(inst) then
-            for prop, data in pairs(props) do
-                if data.has then
-                    local ok
-                    if data.hidden and sethiddenproperty then
-                        ok = pcall(function() sethiddenproperty(inst, prop, data.value) end)
-                    else
-                        ok = pcall(function() inst[prop] = data.value end)
-                    end
-                    if not ok then
-                        table.insert(failed, tostring(inst) .. "." .. prop)
-                    end
-                end
-            end
-        end
+    for object in pairs(State.Ledger) do
+        restoreObject(object)
     end
 
-    if originalQuality ~= nil then
-        pcall(function() settings().Rendering.QualityLevel = originalQuality end)
-        originalQuality = nil
-    end
-
-    if #failed > 0 then
-        warn("[VANTA] Could not restore " .. #failed .. " property/properties:")
-        for i = 1, math.min(#failed, 10) do
-            warn("  - " .. failed[i])
-        end
-    end
-
-    originalProps  = setmetatable({}, { __mode = "k" })
-    optimizedCount = 0
+    State.Ledger = {}
+    State.Tracked = {}
+    State.Queue = {}
+    State.QueueIndex = 1
 end
 
---=====================================================================
--- HELPERS
---=====================================================================
-local function isLocalCharacter(inst)
-    local char = LocalPlayer and LocalPlayer.Character
-    return char ~= nil and inst:IsDescendantOf(char)
-end
+--======================================================
+-- 5. PROTECTED OBJECTS
+--======================================================
 
-local function clearConnections()
-    for _, c in ipairs(connections) do
-        pcall(function() c:Disconnect() end)
-    end
-    connections = {}
-end
+local function isProtected(object)
+    local character = LocalPlayer.Character
 
---=====================================================================
--- OBJECT OPTIMIZATION
---=====================================================================
-local function optimizeObject(obj, opts)
-    if not obj or not obj.Parent or not opts then return end
-    if opts.skipLocalCharacter and isLocalCharacter(obj) then return end
-
-    if opts.particles then
-        if obj:IsA("ParticleEmitter")
-            or obj:IsA("Smoke")
-            or obj:IsA("Fire")
-            or obj:IsA("Sparkles")
-            or obj:IsA("Trail")
-            or obj:IsA("Beam")
-        then
-            setProp(obj, "Enabled", false)
-        elseif obj:IsA("Explosion") then
-            setProp(obj, "Visible", false)
-        end
+    if character and object:IsDescendantOf(character) then
+        return true
     end
 
-    if opts.textures and (obj:IsA("Decal") or obj:IsA("Texture")) then
-        setProp(obj, "Transparency", 1)
-    end
+    local current = object
 
-    if opts.meshTextures and obj:IsA("MeshPart") then
-        setProp(obj, "TextureID", "")
-    end
-
-    if opts.materials and obj:IsA("BasePart") then
-        setProp(obj, "Material", Enum.Material.SmoothPlastic)
-        setProp(obj, "Reflectance", 0)
-        setProp(obj, "CastShadow", false)
-    end
-
-    if opts.lights then
-        if obj:IsA("PointLight")
-            or obj:IsA("SpotLight")
-            or obj:IsA("SurfaceLight")
-        then
-            setProp(obj, "Enabled", false)
-        end
-    end
-
-    if opts.surfaceGuis and obj:IsA("SurfaceGui") then
-        setProp(obj, "Enabled", false)
-    end
-end
-
---=====================================================================
--- LIGHTING
---=====================================================================
-local function optimizeLighting(opts)
-    if not opts then return end
-
-    if opts.lighting then
-        setProp(Lighting, "GlobalShadows", false)
-        setProp(Lighting, "FogEnd", 9e9)
-        setProp(Lighting, "Brightness", 1)
-        setProp(Lighting, "EnvironmentDiffuseScale", 0)
-        setProp(Lighting, "EnvironmentSpecularScale", 0)
-    end
-
-    if opts.postFX then
-        for _, v in ipairs(Lighting:GetChildren()) do
-            if v:IsA("BlurEffect")
-                or v:IsA("BloomEffect")
-                or v:IsA("ColorCorrectionEffect")
-                or v:IsA("DepthOfFieldEffect")
-                or v:IsA("SunRaysEffect")
-            then
-                setProp(v, "Enabled", false)
-            end
-        end
-    end
-
-    if opts.atmosphere then
-        for _, v in ipairs(Lighting:GetChildren()) do
-            if v:IsA("Atmosphere") then
-                setProp(v, "Density", 0)
-                setProp(v, "Haze", 0)
-                setProp(v, "Glare", 0)
-            end
-        end
-    end
-end
-
---=====================================================================
--- TERRAIN
---=====================================================================
-local function optimizeTerrain(opts)
-    if not opts then return end
-    local terrain = Workspace:FindFirstChildOfClass("Terrain")
-    if not terrain then return end
-
-    if opts.terrain then
-        pcall(function() setProp(terrain, "Decoration", false) end)
-    end
-    if opts.water then
-        setProp(terrain, "WaterWaveSize", 0)
-        setProp(terrain, "WaterWaveSpeed", 0)
-        setProp(terrain, "WaterReflectance", 0)
-        setProp(terrain, "WaterTransparency", 1)
-    end
-    if opts.clouds then
-        local clouds = terrain:FindFirstChildOfClass("Clouds")
-        if clouds then
-            setProp(clouds, "Enabled", false)
-        end
-    end
-end
-
---=====================================================================
--- CLIENT SETTINGS
---=====================================================================
-local function optimizeClientSettings(opts)
-    if not opts then return end
-
-    if opts.qualityLevel then
-        pcall(function()
-            if originalQuality == nil then
-                originalQuality = settings().Rendering.QualityLevel
-            end
-            settings().Rendering.QualityLevel = Enum.QualityLevel.Level01
-        end)
-    end
-
-    -- Prefer the public property; fall back to hidden property only if needed.
-    if opts.animatorThrottling then
-        local done = pcall(function()
-            local original = Workspace.ClientAnimatorThrottling
-            originalProps[Workspace] = originalProps[Workspace] or {}
-            originalProps[Workspace]["ClientAnimatorThrottling"] = {
-                has    = true,
-                value  = original,
-                hidden = false,
-            }
-            Workspace.ClientAnimatorThrottling = Enum.ClientAnimatorThrottlingMode.Disabled
-        end)
-
-        if not done and sethiddenproperty and gethiddenproperty then
-            pcall(function()
-                local original = gethiddenproperty(Workspace, "ClientAnimatorThrottling")
-                originalProps[Workspace] = originalProps[Workspace] or {}
-                originalProps[Workspace]["ClientAnimatorThrottling"] = {
-                    has    = true,
-                    value  = original,
-                    hidden = true,
-                }
-                sethiddenproperty(
-                    Workspace,
-                    "ClientAnimatorThrottling",
-                    Enum.ClientAnimatorThrottlingMode.Disabled
-                )
-            end)
-        end
-    end
-end
-
---=====================================================================
--- CHARACTERS
---=====================================================================
-local function cleanCharacter(char, opts)
-    if not char or not opts then return end
-
-    for _, obj in ipairs(char:GetDescendants()) do
-        optimizeObject(obj, opts)
-    end
-
-    if opts.otherAccessories and char ~= LocalPlayer.Character then
-        for _, acc in ipairs(char:GetChildren()) do
-            if acc:IsA("Accessory") then
-                for _, part in ipairs(acc:GetDescendants()) do
-                    if part:IsA("BasePart") then
-                        setProp(part, "Transparency", 1)
-                        setProp(part, "LocalTransparencyModifier", 1)
-                    end
-                end
-            end
-        end
-    end
-end
-
---=====================================================================
--- WORKSPACE SCAN
---=====================================================================
-local function scanWorkspace(opts)
-    if not opts then return end
-    local list = Workspace:GetDescendants()
-    for i = 1, #list do
-        optimizeObject(list[i], opts)
-        if i % 100 == 0 then task.wait() end
-    end
-end
-
---=====================================================================
--- REALTIME CLEANUP (race-safe)
---=====================================================================
-local function setupRealtime(opts)
-    clearConnections()
-    if not opts or not opts.realtime then return end
-
-    local pending = {}
-    local head    = 1
-    local draining = false
-
-    local function drain()
-        if draining then return end
-        draining = true
-
-        task.spawn(function()
-            while true do
-                while head <= #pending do
-                    local o = pending[head]
-                    head = head + 1
-                    if currentOpts and o and o.Parent then
-                        optimizeObject(o, currentOpts)
-                    end
-                    if (head - 1) % 100 == 0 then task.wait() end
-                end
-                -- Fully drained at this point (no yields between loop exit and here).
-                pending = {}
-                head    = 1
-                draining = false
-                return
-            end
-        end)
-    end
-
-    local function enqueue(obj)
-        if not obj then return end
-        table.insert(pending, obj)
-        drain()
-    end
-
-    table.insert(connections, Workspace.DescendantAdded:Connect(enqueue))
-
-    if opts.lighting then
-        table.insert(connections, Lighting:GetPropertyChangedSignal("GlobalShadows"):Connect(function()
-            if currentOpts and currentOpts.lighting and Lighting.GlobalShadows then
-                setProp(Lighting, "GlobalShadows", false)
-            end
-        end))
-    end
-
-    if opts.characterFX then
-        local function watchCharacter(char)
-            if not char then return end
-            task.defer(function()
-                if currentOpts then cleanCharacter(char, currentOpts) end
-            end)
-            table.insert(connections, char.DescendantAdded:Connect(enqueue))
+    while current and current ~= Workspace do
+        if current:IsA("Tool") then
+            return true
         end
 
-        for _, plr in ipairs(Players:GetPlayers()) do
-            if plr.Character then watchCharacter(plr.Character) end
-            table.insert(connections, plr.CharacterAdded:Connect(watchCharacter))
-        end
-
-        table.insert(connections, Players.PlayerAdded:Connect(function(plr)
-            table.insert(connections, plr.CharacterAdded:Connect(watchCharacter))
-        end))
+        current = current.Parent
     end
+
+    return false
 end
 
---=====================================================================
--- STATUS + NOTIFY
---=====================================================================
-local function updateStatus()
-    if statusLabel then
-        pcall(function()
-            statusLabel:SetDesc(
-                "Mode: " .. tostring(currentMode)
-                .. "   |   Optimized objects: " .. tostring(optimizedCount)
+--======================================================
+-- 6. VISUAL OPTIMIZER
+--======================================================
+
+local function optimizeInstance(object)
+    if not State.Enabled then
+        return
+    end
+
+    if not object or not object.Parent then
+        return
+    end
+
+    if isProtected(object) then
+        return
+    end
+
+    local profile = Profiles[State.Mode]
+
+    if not profile then
+        return
+    end
+
+    local didChange = false
+
+    if object:IsA("BasePart") then
+
+        if profile.PartShadows then
+            change(object, "CastShadow", false)
+            didChange = true
+        end
+
+        if object:IsA("MeshPart") then
+            remember(object, "RenderFidelity")
+
+            safeSet(
+                object,
+                "RenderFidelity",
+                Enum.RenderFidelity.Performance
             )
-        end)
+
+            didChange = true
+        end
+
+    elseif object:IsA("ParticleEmitter") then
+
+        local rate = safeGet(object, "Rate")
+
+        if rate ~= nil then
+            remember(object, "Rate")
+
+            local originalRate = State.Ledger[object].Rate
+
+            safeSet(
+                object,
+                "Rate",
+                originalRate * profile.ParticleMultiplier
+            )
+
+            didChange = true
+        end
+
+    elseif object:IsA("Trail") or object:IsA("Beam") then
+
+        if profile.DisableEffects then
+            change(object, "Enabled", false)
+            didChange = true
+        end
+
+    elseif object:IsA("Decal") or object:IsA("Texture") then
+
+        if profile.HideTextures then
+            change(object, "Transparency", 1)
+            didChange = true
+        end
+
+    elseif object:IsA("PointLight")
+        or object:IsA("SpotLight")
+        or object:IsA("SurfaceLight") then
+
+        change(object, "Shadows", false)
+        didChange = true
+
+    elseif object:IsA("PostEffect") then
+
+        if profile.DisableEffects then
+            change(object, "Enabled", false)
+            didChange = true
+        end
     end
-    if statsLabel then
-        pcall(function()
-            statsLabel:SetDesc(currentOpts and "Optimization active" or "No optimization active")
-        end)
+
+    if didChange then
+        State.Optimized = State.Optimized + 1
     end
 end
 
-local function notify(title, content)
-    if not Window then return end
+--======================================================
+-- 7. GRADUAL WORLD SCANNER
+--======================================================
+
+local function addToQueue(object)
+    if object then
+        table.insert(State.Queue, object)
+    end
+end
+
+local function seedScanner()
+    State.Queue = {}
+    State.QueueIndex = 1
+
+    for _, object in ipairs(Workspace:GetChildren()) do
+        addToQueue(object)
+    end
+end
+
+local function processQueue()
+    if not State.Enabled then
+        return
+    end
+
+    local processed = 0
+
+    while State.QueueIndex <= #State.Queue
+        and processed < CONFIG.BatchSize do
+
+        local object = State.Queue[State.QueueIndex]
+
+        State.QueueIndex = State.QueueIndex + 1
+        processed = processed + 1
+
+        if object and object.Parent then
+
+            State.Scanned = State.Scanned + 1
+
+            if not isProtected(object) then
+
+                table.insert(State.Tracked, object)
+
+                optimizeInstance(object)
+
+                for _, child in ipairs(object:GetChildren()) do
+                    addToQueue(child)
+                end
+            end
+        end
+    end
+
+    if State.QueueIndex > #State.Queue then
+        State.Queue = {}
+        State.QueueIndex = 1
+    end
+end
+
+local function startScanner()
+    seedScanner()
+
+    if State.Connections.Scanner then
+        State.Connections.Scanner:Disconnect()
+    end
+
+    State.Connections.Scanner =
+        RunService.Heartbeat:Connect(processQueue)
+end
+
+--======================================================
+-- 8. LIGHTING OPTIMIZER
+--======================================================
+
+local function optimizeLighting()
+    if not State.Enabled then
+        return
+    end
+
+    local profile = Profiles[State.Mode]
+
+    change(
+        Lighting,
+        "GlobalShadows",
+        profile.GlobalShadows
+    )
+
     pcall(function()
-        Window:Notify({ Title = title, Content = content, Duration = 3 })
+        change(Lighting, "EnvironmentDiffuseScale", 0)
+        change(Lighting, "EnvironmentSpecularScale", 0)
     end)
-end
 
---=====================================================================
--- TOGGLE SYNC
---=====================================================================
-local function syncToggles(opts)
-    suppressToggleCallbacks = true
-    local defaults = newOptions()
-    for key, toggle in pairs(toggleRefs) do
-        local value = defaults[key]
-        if opts and opts[key] ~= nil then value = opts[key] end
-        pcall(function() toggle:SetValue(value) end)
+    local terrain = Workspace:FindFirstChildOfClass("Terrain")
+
+    if terrain and State.Mode == "MAXIMUM" then
+        change(terrain, "Decoration", false)
     end
-    suppressToggleCallbacks = false
 end
 
---=====================================================================
--- APPLY / RESTORE
---=====================================================================
-local function applyOptions(opts, modeName)
-    if not opts then return end
+--======================================================
+-- 9. ENGINE CONTROLS
+--======================================================
+
+local function enableEngine()
+    if State.Enabled then
+        return
+    end
+
+    State.Enabled = true
+
+    State.Scanned = 0
+    State.Optimized = 0
+
+    optimizeLighting()
+    startScanner()
+
+    State.Connections.NewDescendant =
+        Workspace.DescendantAdded:Connect(function(object)
+
+            if State.Enabled then
+                addToQueue(object)
+            end
+        end)
+end
+
+local function disableEngine()
+    State.Enabled = false
+
+    if State.Connections.Scanner then
+        State.Connections.Scanner:Disconnect()
+        State.Connections.Scanner = nil
+    end
+
+    if State.Connections.NewDescendant then
+        State.Connections.NewDescendant:Disconnect()
+        State.Connections.NewDescendant = nil
+    end
 
     restoreAll()
-    currentOpts = opts
-    currentMode = modeName or "custom"
-
-    optimizeLighting(opts)
-    optimizeTerrain(opts)
-    optimizeClientSettings(opts)
-    scanWorkspace(opts)
-
-    for _, plr in ipairs(Players:GetPlayers()) do
-        if plr.Character then cleanCharacter(plr.Character, opts) end
-    end
-
-    setupRealtime(opts)
-    syncToggles(opts)
-    updateStatus()
-    notify("VANTA", "Mode applied: " .. tostring(currentMode))
 end
 
-local function applyPreset(name)
-    if name == "restore" then
-        clearConnections()
-        restoreAll()
-        currentOpts = nil
-        currentMode = "restored"
-        syncToggles(nil)
-        updateStatus()
-        notify("VANTA", "All changes restored.")
+local function applyMode(mode)
+    if not Profiles[mode] then
         return
     end
 
-    local preset = {}
+    State.Mode = mode
 
-    if name == "balanced" then
-        preset = {
-            particles = true, textures = false, materials = false, meshTextures = false,
-            lighting = true, postFX = true, atmosphere = true,
-            terrain = false, water = false, clouds = false,
-            lights = false, surfaceGuis = false,
-            otherAccessories = false, realtime = true,
-            qualityLevel = false, animatorThrottling = false,
-            characterFX = true, skipLocalCharacter = true,
-        }
-    elseif name == "aggressive" then
-        preset = {
-            particles = true, textures = true, materials = true, meshTextures = true,
-            lighting = true, postFX = true, atmosphere = true,
-            terrain = true, water = true, clouds = true,
-            lights = true, surfaceGuis = true,
-            otherAccessories = false, realtime = true,
-            qualityLevel = true, animatorThrottling = true,
-            characterFX = true, skipLocalCharacter = false,
-        }
-    elseif name == "pvp" then
-        preset = {
-            particles = true, textures = false, materials = false, meshTextures = false,
-            lighting = true, postFX = true, atmosphere = true,
-            terrain = false, water = false, clouds = false,
-            lights = false, surfaceGuis = false,
-            otherAccessories = true, realtime = true,
-            qualityLevel = false, animatorThrottling = false,
-            characterFX = true, skipLocalCharacter = true,
-        }
+    if State.Enabled then
+        disableEngine()
+        enableEngine()
+    end
+end
+
+local function toggleEngine()
+    if State.Enabled then
+        disableEngine()
     else
+        enableEngine()
+    end
+end
+
+--======================================================
+-- 10. FPS MONITOR
+--======================================================
+
+local frameTotal = 0
+local frameCount = 0
+local smoothedDelta = 1 / 60
+
+State.Connections.FPS =
+    RunService.Heartbeat:Connect(function(delta)
+
+        smoothedDelta =
+            smoothedDelta * 0.90 + delta * 0.10
+
+        frameTotal = frameTotal + delta
+        frameCount = frameCount + 1
+
+        if frameTotal >= CONFIG.FPSInterval then
+
+            State.FPS =
+                math.floor(frameCount / frameTotal + 0.5)
+
+            State.FrameTime = smoothedDelta * 1000
+
+            frameTotal = 0
+            frameCount = 0
+        end
+    end)
+
+--======================================================
+-- 11. NETWORK MONITOR
+--======================================================
+
+local function readRobloxPing()
+
+    local ok, value = pcall(function()
+
+        return Stats.Network.ServerStatsItem["Data Ping"]:GetValue()
+    end)
+
+    if ok and tonumber(value) then
+        return tonumber(value)
+    end
+
+    local ok2, value2 = pcall(function()
+
+        return Stats.PerformanceStats.Ping:GetValue()
+    end)
+
+    if ok2 and tonumber(value2) then
+        return tonumber(value2)
+    end
+
+    return nil
+end
+
+task.spawn(function()
+
+    while State.Running do
+
+        local ping = readRobloxPing()
+
+        if ping then
+
+            State.Ping = math.floor(ping + 0.5)
+
+            State.PingStatus = "LIVE"
+
+            State.LagSpike =
+                ping >= CONFIG.LagSpikeThreshold
+
+        else
+
+            State.Ping = nil
+            State.PingStatus = "UNAVAILABLE"
+            State.LagSpike = false
+        end
+
+        task.wait(CONFIG.PingInterval)
+    end
+end)
+
+--======================================================
+-- 12. ADAPTIVE ENGINE
+--======================================================
+
+local function adaptiveUpdate()
+
+    if not State.Enabled or not State.Adaptive then
         return
     end
 
-    local opts = newOptions()
-    for k, v in pairs(preset) do opts[k] = v end
-    applyOptions(opts, name)
-end
+    if State.FPS > 0 and State.FPS < 25 then
 
-local function reapplyCustom()
-    if not currentOpts then
-        currentOpts = newOptions()
-    end
-    applyOptions(currentOpts, "custom")
-end
+        if State.Mode == "BALANCED" then
+            applyMode("STRONG")
 
---=====================================================================
--- GUI PARENT DISCOVERY
---=====================================================================
-local function getGuiParents()
-    local list = {}
-    local ok, hui = pcall(function() return gethui and gethui() end)
-    if ok and hui then table.insert(list, hui) end
+        elseif State.Mode == "STRONG" then
+            applyMode("MAXIMUM")
+        end
 
-    local ok2, core = pcall(function() return game:GetService("CoreGui") end)
-    if ok2 and core then table.insert(list, core) end
+    elseif State.FPS >= 55 then
 
-    local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
-    if pg then table.insert(list, pg) end
+        if State.Mode == "MAXIMUM" then
+            applyMode("STRONG")
 
-    return list
-end
-
-local function collectScreenGuis()
-    local set = {}
-    for _, parent in ipairs(getGuiParents()) do
-        for _, obj in ipairs(parent:GetChildren()) do
-            if obj:IsA("ScreenGui") then
-                set[obj] = true
-            end
+        elseif State.Mode == "STRONG" then
+            applyMode("BALANCED")
         end
     end
-    return set
 end
 
--- Verify by looking for the window title inside the new ScreenGui,
--- not just by name. Falls back to Fluent's known name.
-local function detectWindowGui(before, timeout)
-    timeout = timeout or 4
-    local t0 = os.clock()
+task.spawn(function()
 
-    repeat
-        for _, parent in ipairs(getGuiParents()) do
-            for _, obj in ipairs(parent:GetChildren()) do
-                if obj:IsA("ScreenGui")
-                    and obj.Name ~= "VantaToggle"
-                    and not before[obj]
-                then
-                    for _, d in ipairs(obj:GetDescendants()) do
-                        if d:IsA("TextLabel") and d.Text
-                            and d.Text:find("VANTA", 1, true)
-                        then
-                            return obj
-                        end
+    while State.Running do
+
+        task.wait(CONFIG.AdaptiveInterval)
+
+        pcall(adaptiveUpdate)
+    end
+end)
+
+--======================================================
+-- 13. NETWORK SAVER
+--======================================================
+
+local function toggleNetworkSaver()
+
+    State.NetworkSaver = not State.NetworkSaver
+
+    State.LastServerMessage =
+        State.NetworkSaver
+        and "NETWORK SAVER ON"
+        or "NETWORK SAVER OFF"
+end
+
+-- This only reduces this script's own HTTP activity.
+-- It does not throttle or accelerate Roblox gameplay traffic.
+
+--======================================================
+-- 14. HTTP REQUEST SUPPORT
+--======================================================
+
+local function getHttpRequest()
+
+    local requestFunction
+
+    pcall(function()
+        if syn and type(syn.request) == "function" then
+            requestFunction = syn.request
+        end
+    end)
+
+    if requestFunction then
+        return requestFunction
+    end
+
+    pcall(function()
+        if type(http_request) == "function" then
+            requestFunction = http_request
+        end
+    end)
+
+    if requestFunction then
+        return requestFunction
+    end
+
+    pcall(function()
+        if type(request) == "function" then
+            requestFunction = request
+        end
+    end)
+
+    return requestFunction
+end
+
+local function httpGet(url)
+
+    local requestFunction = getHttpRequest()
+
+    if requestFunction then
+
+        local ok, response = pcall(function()
+
+            return requestFunction({
+                Url = url,
+                Method = "GET",
+                Headers = {
+                    Accept = "application/json"
+                }
+            })
+        end)
+
+        if ok and response then
+
+            local status = tonumber(response.StatusCode)
+
+            if status and status ~= 200 then
+                return nil, "HTTP " .. tostring(status)
+            end
+
+            return response.Body
+        end
+    end
+
+    local ok, body = pcall(function()
+        return game:HttpGet(url)
+    end)
+
+    if ok then
+        return body
+    end
+
+    return nil, tostring(body)
+end
+
+--======================================================
+-- 15. SERVER FINDER
+--======================================================
+
+local ServerFinder = {
+    Running = false,
+    BestServer = nil,
+}
+
+local function fetchServerPage(cursor)
+
+    local url =
+        "https://games.roblox.com/v1/games/"
+        .. tostring(game.PlaceId)
+        .. "/servers/Public?sortOrder=Asc&limit="
+        .. tostring(CONFIG.ServerPageSize)
+        .. "&excludeFullGames=true"
+
+    if cursor and cursor ~= "" then
+
+        url = url
+            .. "&cursor="
+            .. HttpService:UrlEncode(cursor)
+    end
+
+    local body, err = httpGet(url)
+
+    if not body then
+        return nil, err
+    end
+
+    local ok, data = pcall(function()
+        return HttpService:JSONDecode(body)
+    end)
+
+    if not ok or type(data) ~= "table" then
+        return nil, "INVALID JSON"
+    end
+
+    return data
+end
+
+local function isBetterServer(candidate, current)
+
+    if not current then
+        return true
+    end
+
+    local candidatePlayers =
+        tonumber(candidate.playing) or math.huge
+
+    local currentPlayers =
+        tonumber(current.playing) or math.huge
+
+    return candidatePlayers < currentPlayers
+end
+
+local function findBestServer()
+
+    if ServerFinder.Running then
+        State.LastServerMessage = "SEARCH ALREADY RUNNING"
+        return
+    end
+
+    ServerFinder.Running = true
+    ServerFinder.BestServer = nil
+
+    State.LastServerMessage = "SEARCHING SERVERS"
+
+    task.spawn(function()
+
+        local cursor = nil
+        local best = nil
+
+        local maxPages = State.NetworkSaver
+            and CONFIG.SaverPages
+            or CONFIG.ServerPages
+
+        local delayTime = State.NetworkSaver
+            and CONFIG.SaverDelay
+            or CONFIG.ServerDelay
+
+        for page = 1, maxPages do
+
+            if not ServerFinder.Running then
+                break
+            end
+
+            local data, err = fetchServerPage(cursor)
+
+            if not data or type(data.data) ~= "table" then
+
+                State.LastServerMessage =
+                    "API ERROR: " .. tostring(err or "UNKNOWN")
+
+                break
+            end
+
+            for _, server in ipairs(data.data) do
+
+                local playing = tonumber(server.playing)
+                local maximum = tonumber(server.maxPlayers)
+
+                if server.id
+                    and server.id ~= game.JobId
+                    and playing
+                    and maximum
+                    and playing < maximum then
+
+                    if isBetterServer(server, best) then
+                        best = server
                     end
                 end
             end
+
+            cursor = data.nextPageCursor
+
+            if not cursor then
+                break
+            end
+
+            if best and tonumber(best.playing) == 0 then
+                break
+            end
+
+            task.wait(delayTime)
         end
-        task.wait(0.05)
-    until os.clock() - t0 > timeout
 
-    for _, parent in ipairs(getGuiParents()) do
-        local fluent = parent:FindFirstChild("Fluent")
-        if fluent and fluent:IsA("ScreenGui") then
-            return fluent
+        ServerFinder.Running = false
+
+        if not best then
+
+            if State.LastServerMessage == "SEARCHING SERVERS" then
+                State.LastServerMessage = "NO SERVER FOUND"
+            end
+
+            return
         end
-    end
 
-    return nil
-end
+        ServerFinder.BestServer = best
 
---=====================================================================
--- FLUENT LOADER (cached + hash-logged)
---=====================================================================
-local FLUENT_URL   = "https://github.com/dawid-scripts/Fluent/releases/latest/download/main.lua"
-local FLUENT_CACHE = "vanta_fluent.lua"
+        State.LastServerMessage =
+            "FOUND: "
+            .. tostring(best.playing)
+            .. "/"
+            .. tostring(best.maxPlayers)
 
-local function hashSource(src)
-    if crypt and crypt.hash then
-        local ok, h = pcall(function() return crypt.hash(src, "sha256") end)
-        if ok and h then return h end
-    end
-    if syn and syn.crypt and syn.crypt.hash then
-        local ok, h = pcall(function() return syn.crypt.hash(src) end)
-        if ok and h then return h end
-    end
-    return nil
-end
+        task.wait(0.4)
 
-local function getFluentSource()
-    -- 1) Cached copy (offline / repeated runs)
-    local cached
-    pcall(function()
-        if isfile and readfile and isfile(FLUENT_CACHE) then
-            cached = readfile(FLUENT_CACHE)
+        local ok, err = pcall(function()
+
+            TeleportService:TeleportToPlaceInstance(
+                game.PlaceId,
+                best.id,
+                LocalPlayer
+            )
+        end)
+
+        if not ok then
+            State.LastServerMessage =
+                "TELEPORT ERROR: " .. tostring(err)
         end
     end)
-    if cached and #cached > 1000 then
-        local h = hashSource(cached)
-        print("[VANTA] Fluent source loaded from cache."
-            .. (h and ("  SHA256: " .. h) or ("  length: " .. #cached)))
-        return cached
-    end
-
-    -- 2) Download and cache
-    local ok, src = pcall(function() return game:HttpGet(FLUENT_URL) end)
-    if not ok or not src or #src < 1000 then
-        warn("[VANTA] Failed to download Fluent UI library.")
-        return nil
-    end
-
-    local h = hashSource(src)
-    print("[VANTA] Fluent source downloaded."
-        .. (h and ("  SHA256: " .. h) or ("  length: " .. #src)))
-
-    pcall(function()
-        if writefile then writefile(FLUENT_CACHE, src) end
-    end)
-
-    return src
 end
 
-local function loadFluent()
-    local src = getFluentSource()
-    if not src then return nil end
-    local fn, err = loadstring(src)
-    if not fn then
-        warn("[VANTA] Fluent failed to compile: " .. tostring(err))
-        return nil
-    end
-    local ok, res = pcall(fn)
-    if not ok or not res then
-        warn("[VANTA] Fluent runtime error: " .. tostring(res))
-        return nil
-    end
-    return res
+local function cancelServerSearch()
+
+    ServerFinder.Running = false
+
+    State.LastServerMessage = "SEARCH CANCELLED"
 end
 
---=====================================================================
--- BUILD UI
---=====================================================================
-local Fluent = loadFluent()
-if not Fluent then
-    warn("[VANTA] Aborting: UI library unavailable.")
-    return
-end
+State.Connections.TeleportFailed =
+    TeleportService.TeleportInitFailed:Connect(
+        function(player, result, message)
 
-local beforeGuis = collectScreenGuis()
+            if player == LocalPlayer then
 
-Window = Fluent:CreateWindow({
-    Title    = "VANTA | Blox Fruits Lag Killer",
-    SubTitle = "Delta Executor  •  Multi-Mode Optimizer",
-    TabWidth = 160,
-    Size     = UDim2.fromOffset(540, 420),
-    Acrylic  = true,
-    Theme    = "Dark",
-})
-
-windowGui = detectWindowGui(beforeGuis)
-
---=====================================================================
--- FLOATING ANIMATED TOGGLE BUTTON
---=====================================================================
-local guiParent
-do
-    local ok, hui = pcall(function() return gethui and gethui() end)
-    if ok and hui then
-        guiParent = hui
-    else
-        local ok2, core = pcall(function() return game:GetService("CoreGui") end)
-        guiParent = (ok2 and core) or LocalPlayer:WaitForChild("PlayerGui")
-    end
-end
-
-toggleGui = Instance.new("ScreenGui")
-toggleGui.Name             = "VantaToggle"
-toggleGui.ResetOnSpawn     = false
-toggleGui.IgnoreGuiInset   = true
-toggleGui.DisplayOrder     = 999
-toggleGui.Parent           = guiParent
-
-toggleBtn = Instance.new("TextButton")
-toggleBtn.Name             = "VantaToggleBtn"
-toggleBtn.AnchorPoint      = Vector2.new(0.5, 0.5)
-toggleBtn.Size             = UDim2.fromOffset(52, 52)
-toggleBtn.Position         = UDim2.new(1, -34, 0.5, 0)
-toggleBtn.BackgroundColor3 = Color3.fromRGB(22, 22, 28)
-toggleBtn.Text             = ""
-toggleBtn.AutoButtonColor  = false
-toggleBtn.BorderSizePixel  = 0
-toggleBtn.ClipsDescendants = true
-toggleBtn.Parent           = toggleGui
-
-local corner = Instance.new("UICorner")
-corner.CornerRadius = UDim.new(1, 0)
-corner.Parent       = toggleBtn
-
-local gradient = Instance.new("UIGradient")
-gradient.Color = ColorSequence.new({
-    ColorSequenceKeypoint.new(0.00, Color3.fromRGB(120, 40, 200)),
-    ColorSequenceKeypoint.new(0.50, Color3.fromRGB(200, 40, 90)),
-    ColorSequenceKeypoint.new(1.00, Color3.fromRGB(120, 40, 200)),
-})
-gradient.Rotation = 0
-gradient.Parent   = toggleBtn
-
-local stroke = Instance.new("UIStroke")
-stroke.Color        = Color3.fromRGB(200, 200, 220)
-stroke.Thickness    = 1.5
-stroke.Transparency = 0.15
-stroke.Parent       = toggleBtn
-
-local label = Instance.new("TextLabel")
-label.Size                   = UDim2.fromScale(1, 1)
-label.BackgroundTransparency = 1
-label.Text                   = "X"
-label.TextColor3             = Color3.fromRGB(245, 245, 250)
-label.Font                   = Enum.Font.GothamBold
-label.TextSize               = 20
-label.Parent                 = toggleBtn
-
-local uiScale = Instance.new("UIScale")
-uiScale.Scale  = 0
-uiScale.Parent = toggleBtn
-
-TweenService:Create(
-    uiScale,
-    TweenInfo.new(0.45, Enum.EasingStyle.Back, Enum.EasingDirection.Out),
-    { Scale = 1 }
-):Play()
-
-RunService.RenderStepped:Connect(function(dt)
-    if not toggleGui or not toggleGui.Parent then return end
-    gradient.Rotation = (gradient.Rotation + dt * 45) % 360
-end)
-
-task.spawn(function()
-    while toggleGui and toggleGui.Parent do
-        local ti = TweenInfo.new(1.4, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut)
-        TweenService:Create(stroke, ti, { Transparency = 0.65 }):Play()
-        task.wait(1.4)
-        if not (toggleGui and toggleGui.Parent) then break end
-        TweenService:Create(stroke, ti, { Transparency = 0.05 }):Play()
-        task.wait(1.4)
-    end
-end)
-
---=====================================================================
--- HIDE / SHOW
---=====================================================================
-local function applyButtonState()
-    label.Text = isWindowVisible and "X" or "V"
-end
-
-local function setWindowVisible(visible)
-    isWindowVisible = visible
-
-    if not windowGui then
-        windowGui = detectWindowGui({ [toggleGui] = true }, 1)
-    end
-    if windowGui then
-        pcall(function() windowGui.Enabled = visible end)
-    end
-
-    applyButtonState()
-
-    TweenService:Create(
-        uiScale,
-        TweenInfo.new(0.18, Enum.EasingStyle.Back, Enum.EasingDirection.Out),
-        { Scale = 1.15 }
-    ):Play()
-    task.delay(0.18, function()
-        if not toggleBtn or not toggleBtn.Parent then return end
-        TweenService:Create(
-            uiScale,
-            TweenInfo.new(0.22, Enum.EasingStyle.Quad, Enum.EasingDirection.Out),
-            { Scale = 1 }
-        ):Play()
-    end)
-
-    notify(
-        "VANTA",
-        visible and "Interface restored."
-            or "Interface hidden. Tap the floating button to restore."
+                State.LastServerMessage =
+                    "TELEPORT FAILED: " .. tostring(message)
+            end
+        end
     )
-end
 
---=====================================================================
--- DRAG / CLICK / HOVER
---=====================================================================
-local dragging    = false
-local moved       = false
-local dragStart   = nil
-local startCenter = nil
+--======================================================
+-- 16. GUI FRAMEWORK
+--======================================================
 
-toggleBtn.InputBegan:Connect(function(input)
-    if input.UserInputType ~= Enum.UserInputType.MouseButton1
-        and input.UserInputType ~= Enum.UserInputType.Touch
-    then
-        return
+local function create(className, properties, parent)
+
+    local object = Instance.new(className)
+
+    for property, value in pairs(properties or {}) do
+
+        pcall(function()
+            object[property] = value
+        end)
     end
 
-    dragging    = true
-    moved       = false
-    dragStart   = Vector2.new(input.Position.X, input.Position.Y)
-    startCenter = toggleBtn.AbsolutePosition + toggleBtn.AbsoluteSize / 2
+    object.Parent = parent
 
-    TweenService:Create(
-        uiScale,
-        TweenInfo.new(0.12, Enum.EasingStyle.Quad, Enum.EasingDirection.Out),
-        { Scale = 0.9 }
-    ):Play()
+    return object
+end
 
-    local conn
-    conn = input.Changed:Connect(function()
-        if input.UserInputState ~= Enum.UserInputState.End then return end
+local function addCorner(object, radius)
 
-        dragging = false
-        conn:Disconnect()
+    create("UICorner", {
+        CornerRadius = UDim.new(0, radius or 8)
+    }, object)
+end
 
-        if toggleBtn and toggleBtn.Parent then
-            TweenService:Create(
-                uiScale,
-                TweenInfo.new(0.2, Enum.EasingStyle.Back, Enum.EasingDirection.Out),
-                { Scale = 1 }
-            ):Play()
-        end
+local function addStroke(object, color, transparency)
 
-        if not moved then
-            setWindowVisible(not isWindowVisible)
+    create("UIStroke", {
+        Color = color or CONFIG.Colors.Accent,
+        Transparency = transparency or 0.75,
+        Thickness = 1
+    }, object)
+end
+
+local function getGuiParent()
+
+    local parent
+
+    pcall(function()
+
+        if type(gethui) == "function" then
+            parent = gethui()
         end
     end)
+
+    if parent then
+        return parent
+    end
+
+    local ok, coreGui = pcall(function()
+        return game:GetService("CoreGui")
+    end)
+
+    if ok and coreGui then
+        return coreGui
+    end
+
+    return LocalPlayer:WaitForChild("PlayerGui")
+end
+
+local GUI = create("ScreenGui", {
+    Name = "OBSIDIAN_DELTA",
+    ResetOnSpawn = false,
+    ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+}, getGuiParent())
+
+--======================================================
+-- 17. MAIN WINDOW
+--======================================================
+
+local Main = create("Frame", {
+    Name = "Main",
+    Size = UDim2.fromOffset(340, 470),
+    Position = UDim2.new(0.5, -170, 0.5, -235),
+    BackgroundColor3 = CONFIG.Colors.Background,
+    BorderSizePixel = 0,
+}, GUI)
+
+addCorner(Main, 12)
+addStroke(Main, CONFIG.Colors.Accent, 0.65)
+
+local Header = create("Frame", {
+    Size = UDim2.new(1, 0, 0, 55),
+    BackgroundColor3 = CONFIG.Colors.Panel,
+    BorderSizePixel = 0,
+}, Main)
+
+addCorner(Header, 12)
+
+create("TextLabel", {
+    Size = UDim2.new(1, -100, 0, 25),
+    Position = UDim2.fromOffset(14, 6),
+    BackgroundTransparency = 1,
+    Text = "OBSIDIAN",
+    TextColor3 = CONFIG.Colors.White,
+    TextSize = 19,
+    Font = Enum.Font.GothamBold,
+    TextXAlignment = Enum.TextXAlignment.Left,
+}, Header)
+
+create("TextLabel", {
+    Size = UDim2.new(1, -100, 0, 17),
+    Position = UDim2.fromOffset(15, 30),
+    BackgroundTransparency = 1,
+    Text = "ADAPTIVE PERFORMANCE ENGINE // 2.2",
+    TextColor3 = CONFIG.Colors.Muted,
+    TextSize = 8,
+    Font = Enum.Font.GothamMedium,
+    TextXAlignment = Enum.TextXAlignment.Left,
+}, Header)
+
+local Minimize = create("TextButton", {
+    Size = UDim2.fromOffset(32, 30),
+    Position = UDim2.new(1, -42, 0, 12),
+    BackgroundColor3 = CONFIG.Colors.Secondary,
+    Text = "—",
+    TextColor3 = CONFIG.Colors.White,
+    TextSize = 18,
+    Font = Enum.Font.GothamBold,
+}, Header)
+
+addCorner(Minimize, 7)
+
+--======================================================
+-- 18. SCROLLING CONTENT
+--======================================================
+
+local Content = create("ScrollingFrame", {
+    Size = UDim2.new(1, -24, 1, -68),
+    Position = UDim2.fromOffset(12, 61),
+    BackgroundTransparency = 1,
+    BorderSizePixel = 0,
+    CanvasSize = UDim2.new(0, 0, 0, 0),
+    AutomaticCanvasSize = Enum.AutomaticSize.Y,
+    ScrollingDirection = Enum.ScrollingDirection.Y,
+    ScrollBarThickness = 3,
+    ScrollBarImageColor3 = CONFIG.Colors.Accent,
+}, Main)
+
+create("UIListLayout", {
+    Padding = UDim.new(0, 8),
+    SortOrder = Enum.SortOrder.LayoutOrder,
+}, Content)
+
+local function makeLabel(text, color, height)
+
+    return create("TextLabel", {
+        Size = UDim2.new(1, 0, 0, height or 22),
+        BackgroundTransparency = 1,
+        Text = text,
+        TextColor3 = color or CONFIG.Colors.Muted,
+        TextSize = 10,
+        Font = Enum.Font.GothamBold,
+        TextXAlignment = Enum.TextXAlignment.Left,
+    }, Content)
+end
+
+local function makeButton(text, callback)
+
+    local button = create("TextButton", {
+        Size = UDim2.new(1, 0, 0, 38),
+        BackgroundColor3 = CONFIG.Colors.Secondary,
+        BorderSizePixel = 0,
+        Text = text,
+        TextColor3 = CONFIG.Colors.White,
+        TextSize = 11,
+        Font = Enum.Font.GothamBold,
+        AutoButtonColor = true,
+    }, Content)
+
+    addCorner(button, 8)
+    addStroke(button, CONFIG.Colors.Accent, 0.86)
+
+    button.MouseButton1Click:Connect(function()
+
+        local ok, err = pcall(callback)
+
+        if not ok then
+            State.LastServerMessage =
+                "ACTION ERROR: " .. tostring(err)
+        end
+    end)
+
+    return button
+end
+
+--======================================================
+-- 19. STATUS PANEL
+--======================================================
+
+makeLabel("SYSTEM MONITOR")
+
+local StatusLabel = create("TextLabel", {
+    Size = UDim2.new(1, 0, 0, 82),
+    BackgroundColor3 = CONFIG.Colors.Panel,
+    BorderSizePixel = 0,
+    Text = "ENGINE: OFF\nFPS: 0\nFRAME TIME: 0 ms\nPING: READING",
+    TextColor3 = CONFIG.Colors.White,
+    TextSize = 11,
+    Font = Enum.Font.Code,
+    TextXAlignment = Enum.TextXAlignment.Left,
+    TextYAlignment = Enum.TextYAlignment.Center,
+}, Content)
+
+addCorner(StatusLabel, 8)
+
+local ServerLabel = create("TextLabel", {
+    Size = UDim2.new(1, 0, 0, 34),
+    BackgroundColor3 = CONFIG.Colors.Panel,
+    BorderSizePixel = 0,
+    Text = "SERVER: READY",
+    TextColor3 = CONFIG.Colors.Accent,
+    TextSize = 10,
+    Font = Enum.Font.Code,
+    TextWrapped = true,
+}, Content)
+
+addCorner(ServerLabel, 8)
+
+--======================================================
+-- 20. PERFORMANCE BUTTONS
+--======================================================
+
+makeLabel("PERFORMANCE ENGINE")
+
+local EngineButton
+EngineButton = makeButton("ENABLE ENGINE", toggleEngine)
+
+local ModeButton
+ModeButton = makeButton("MODE: BALANCED", function()
+
+    local modes = {
+        "BALANCED",
+        "STRONG",
+        "MAXIMUM"
+    }
+
+    local index = table.find(modes, State.Mode) or 1
+
+    index = index % #modes + 1
+
+    applyMode(modes[index])
+
+    ModeButton.Text = "MODE: " .. State.Mode
+end)
+
+local AdaptiveButton
+AdaptiveButton = makeButton("ADAPTIVE: ON", function()
+
+    State.Adaptive = not State.Adaptive
+
+    AdaptiveButton.Text =
+        State.Adaptive
+        and "ADAPTIVE: ON"
+        or "ADAPTIVE: OFF"
+end)
+
+local MonitorButton
+MonitorButton = makeButton("MONITOR: ON", function()
+
+    State.Monitor = not State.Monitor
+
+    MonitorButton.Text =
+        State.Monitor
+        and "MONITOR: ON"
+        or "MONITOR: OFF"
+end)
+
+makeButton("RESCAN WORLD", function()
+
+    if State.Enabled then
+        seedScanner()
+    end
+end)
+
+makeButton("RESTORE ALL", function()
+
+    disableEngine()
+
+    State.Adaptive = false
+    State.Mode = "BALANCED"
+
+    EngineButton.Text = "ENABLE ENGINE"
+    ModeButton.Text = "MODE: BALANCED"
+    AdaptiveButton.Text = "ADAPTIVE: OFF"
+end)
+
+--======================================================
+-- 21. NETWORK BUTTONS
+--======================================================
+
+makeLabel("NETWORK & SERVER")
+
+local NetworkButton
+NetworkButton = makeButton("NETWORK SAVER: OFF", function()
+
+    toggleNetworkSaver()
+
+    NetworkButton.Text =
+        State.NetworkSaver
+        and "NETWORK SAVER: ON"
+        or "NETWORK SAVER: OFF"
+end)
+
+makeButton("FIND LOW-POPULATION SERVER", findBestServer)
+
+makeButton("CANCEL SERVER SEARCH", cancelServerSearch)
+
+--======================================================
+-- 22. MINIMIZE / REOPEN
+--======================================================
+
+local Floating = create("TextButton", {
+    Size = UDim2.fromOffset(48, 48),
+    Position = UDim2.new(0, 18, 0.5, -24),
+    BackgroundColor3 = CONFIG.Colors.Background,
+    Text = "O",
+    TextColor3 = CONFIG.Colors.White,
+    TextSize = 20,
+    Font = Enum.Font.GothamBold,
+    Visible = false,
+}, GUI)
+
+addCorner(Floating, 24)
+addStroke(Floating, CONFIG.Colors.Accent, 0.35)
+
+Minimize.MouseButton1Click:Connect(function()
+
+    Main.Visible = false
+    Floating.Visible = true
+end)
+
+Floating.MouseButton1Click:Connect(function()
+
+    Main.Visible = true
+    Floating.Visible = false
+end)
+
+--======================================================
+-- 23. DRAG SUPPORT
+--======================================================
+
+local dragging = false
+local dragStart
+local startPosition
+
+Header.InputBegan:Connect(function(input)
+
+    if input.UserInputType == Enum.UserInputType.MouseButton1
+        or input.UserInputType == Enum.UserInputType.Touch then
+
+        dragging = true
+        dragStart = input.Position
+        startPosition = Main.Position
+    end
 end)
 
 UserInputService.InputChanged:Connect(function(input)
-    if not dragging then return end
-    if input.UserInputType ~= Enum.UserInputType.MouseMovement
-        and input.UserInputType ~= Enum.UserInputType.Touch
-    then
+
+    if dragging and (
+        input.UserInputType == Enum.UserInputType.MouseMovement
+        or input.UserInputType == Enum.UserInputType.Touch
+    ) then
+
+        local delta = input.Position - dragStart
+
+        Main.Position = UDim2.new(
+            startPosition.X.Scale,
+            startPosition.X.Offset + delta.X,
+            startPosition.Y.Scale,
+            startPosition.Y.Offset + delta.Y
+        )
+    end
+end)
+
+UserInputService.InputEnded:Connect(function(input)
+
+    if input.UserInputType == Enum.UserInputType.MouseButton1
+        or input.UserInputType == Enum.UserInputType.Touch then
+
+        dragging = false
+    end
+end)
+
+--======================================================
+-- 24. LIVE UI UPDATE
+--======================================================
+
+task.spawn(function()
+
+    while State.Running and GUI.Parent do
+
+        task.wait(0.4)
+
+        if State.Monitor then
+
+            local pingText = State.Ping
+                and (tostring(State.Ping) .. " ms")
+                or State.PingStatus
+
+            local spikeText =
+                State.LagSpike and " [SPIKE]" or ""
+
+            StatusLabel.Text =
+                "ENGINE: "
+                .. (State.Enabled and "ACTIVE" or "OFF")
+                .. "\nFPS: "
+                .. tostring(State.FPS)
+                .. "\nFRAME TIME: "
+                .. string.format("%.1f ms", State.FrameTime)
+                .. "\nPING: "
+                .. pingText
+                .. spikeText
+                .. "\nSCANNED: "
+                .. tostring(State.Scanned)
+                .. " | OPTIMIZED: "
+                .. tostring(State.Optimized)
+
+        else
+
+            StatusLabel.Text =
+                "ENGINE: "
+                .. (State.Enabled and "ACTIVE" or "OFF")
+                .. "\nMONITOR: PAUSED"
+                .. "\nMODE: "
+                .. State.Mode
+        end
+
+        ServerLabel.Text =
+            "SERVER: " .. State.LastServerMessage
+
+        EngineButton.Text =
+            State.Enabled
+            and "DISABLE ENGINE"
+            or "ENABLE ENGINE"
+
+        ModeButton.Text =
+            "MODE: " .. State.Mode
+
+        NetworkButton.Text =
+            State.NetworkSaver
+            and "NETWORK SAVER: ON"
+            or "NETWORK SAVER: OFF"
+    end
+end)
+
+--======================================================
+-- 25. CLEANUP
+--======================================================
+
+local function cleanup()
+
+    if not State.Running then
         return
     end
-    if not toggleBtn or not toggleBtn.Parent then return end
 
-    local current = Vector2.new(input.Position.X, input.Position.Y)
-    local delta   = current - dragStart
-    if math.abs(delta.X) > 8 or math.abs(delta.Y) > 8 then
-        moved = true
+    State.Running = false
+    ServerFinder.Running = false
+
+    disableEngine()
+
+    for _, connection in pairs(State.Connections) do
+
+        if typeof(connection) == "RBXScriptConnection" then
+
+            pcall(function()
+                connection:Disconnect()
+            end)
+        end
     end
 
-    local cam = Workspace.CurrentCamera
-    local vp  = cam and cam.ViewportSize or Vector2.new(1280, 720)
-    local half = toggleBtn.AbsoluteSize / 2
-
-    local target = startCenter + delta
-    target = Vector2.new(
-        math.clamp(target.X, half.X + 4, vp.X - half.X - 4),
-        math.clamp(target.Y, half.Y + 4, vp.Y - half.Y - 4)
-    )
-
-    toggleBtn.Position = UDim2.fromOffset(target.X, target.Y)
-end)
-
-toggleBtn.MouseEnter:Connect(function()
-    if dragging or not toggleBtn or not toggleBtn.Parent then return end
-    TweenService:Create(
-        uiScale,
-        TweenInfo.new(0.15, Enum.EasingStyle.Quad, Enum.EasingDirection.Out),
-        { Scale = 1.12 }
-    ):Play()
-end)
-
-toggleBtn.MouseLeave:Connect(function()
-    if dragging or not toggleBtn or not toggleBtn.Parent then return end
-    TweenService:Create(
-        uiScale,
-        TweenInfo.new(0.2, Enum.EasingStyle.Quad, Enum.EasingDirection.Out),
-        { Scale = 1 }
-    ):Play()
-end)
-
-applyButtonState()
-
---=====================================================================
--- TABS
---=====================================================================
-local Tabs = {
-    Modes     = Window:AddTab({ Title = "Modes",     Icon = "zap" }),
-    Selective = Window:AddTab({ Title = "Selective", Icon = "settings" }),
-    Status    = Window:AddTab({ Title = "Status",    Icon = "activity" }),
-    About     = Window:AddTab({ Title = "About",     Icon = "info" }),
-}
-
---=====================================================================
--- MODES TAB
---=====================================================================
-Tabs.Modes:AddParagraph({
-    Title   = "Performance Modes",
-    Content = "Pick a preset. Use Restore to undo every change.",
-})
-
-Tabs.Modes:AddButton({
-    Title       = "Balanced",
-    Description = "Removes heavy FX only. Keeps textures and materials.",
-    Callback    = function() applyPreset("balanced") end,
-})
-
-Tabs.Modes:AddButton({
-    Title       = "Aggressive",
-    Description = "Maximum performance: textures, shadows, terrain, water and post-FX removed.",
-    Callback    = function() applyPreset("aggressive") end,
-})
-
-Tabs.Modes:AddButton({
-    Title       = "PvP Clarity",
-    Description = "Clears other players' FX and accessories. Your character stays visible.",
-    Callback    = function() applyPreset("pvp") end,
-})
-
-Tabs.Modes:AddButton({
-    Title       = "Restore",
-    Description = "Restores every modified property to its original value.",
-    Callback    = function() applyPreset("restore") end,
-})
-
---=====================================================================
--- SELECTIVE TAB
---=====================================================================
-currentOpts = newOptions()
-
-local function addToggle(title, desc, key, default)
-    local toggle = Tabs.Selective:AddToggle({
-        Title       = title,
-        Description = desc,
-        Default     = default,
-        Callback    = function(v)
-            if suppressToggleCallbacks then return end
-            if not currentOpts then currentOpts = newOptions() end
-            currentOpts[key] = v
-            reapplyCustom()
-        end,
-    })
-    toggleRefs[key] = toggle
+    State.Connections = {}
 end
 
-Tabs.Selective:AddParagraph({
-    Title   = "Effects",
-    Content = "Visual effect cleanup.",
-})
+GUI.Destroying:Connect(cleanup)
 
-addToggle("Particles & FX", "ParticleEmitter, Smoke, Fire, Trail, Beam, Explosion", "particles", currentOpts.particles)
-addToggle("Textures & Decals", "Hide all decals and textures", "textures", currentOpts.textures)
-addToggle("Mesh Textures", "Clear MeshPart TextureID", "meshTextures", currentOpts.meshTextures)
-addToggle("Dynamic Lights", "Disable PointLight, SpotLight, SurfaceLight", "lights", currentOpts.lights)
-addToggle("SurfaceGui", "Disable SurfaceGui rendering", "surfaceGuis", currentOpts.surfaceGuis)
-
-Tabs.Selective:AddParagraph({
-    Title   = "World",
-    Content = "Environment and lighting cleanup.",
-})
-
-addToggle("Materials & Shadows", "SmoothPlastic, no reflectance, no shadows", "materials", currentOpts.materials)
-addToggle("Lighting", "Disable global shadows, fog and environment scale", "lighting", currentOpts.lighting)
-addToggle("Post-Processing", "Disable Blur, Bloom, DOF, SunRays, ColorCorrection", "postFX", currentOpts.postFX)
-addToggle("Atmosphere", "Remove atmospheric density, haze and glare", "atmosphere", currentOpts.atmosphere)
-addToggle("Terrain Detail", "Disable terrain decoration and grass", "terrain", currentOpts.terrain)
-addToggle("Water", "Freeze waves and remove water reflection", "water", currentOpts.water)
-addToggle("Clouds", "Disable terrain clouds", "clouds", currentOpts.clouds)
-
-Tabs.Selective:AddParagraph({
-    Title   = "Character & Network",
-    Content = "Player and animation optimization.",
-})
-
-addToggle("Other Players' Accessories", "PvP: hide other players' accessories", "otherAccessories", currentOpts.otherAccessories)
-addToggle("Character FX", "Clean effects on characters", "characterFX", currentOpts.characterFX)
-addToggle("Skip Local Character", "Keep your own character's visuals", "skipLocalCharacter", currentOpts.skipLocalCharacter)
-addToggle("Realtime Cleanup", "Clean newly spawned effects automatically", "realtime", currentOpts.realtime)
-addToggle("Force Quality Level 1", "Force Roblox lowest render quality", "qualityLevel", currentOpts.qualityLevel)
-addToggle("Animator Throttling", "Reduce client animation physics cost", "animatorThrottling", currentOpts.animatorThrottling)
-
---=====================================================================
--- STATUS TAB
---=====================================================================
-statusLabel = Tabs.Status:AddParagraph({
-    Title   = "Status",
-    Content = "Mode: none   |   Optimized objects: 0",
-})
-
-statsLabel = Tabs.Status:AddParagraph({
-    Title   = "Optimization",
-    Content = "No optimization active",
-})
-
-Tabs.Status:AddButton({
-    Title       = "Re-scan Workspace",
-    Description = "Run a full optimization scan again.",
-    Callback    = function()
-        if currentOpts then
-            scanWorkspace(currentOpts)
-            updateStatus()
-            notify("VANTA", "Workspace re-scanned.")
-        else
-            notify("VANTA", "No optimization active.")
-        end
-    end,
-})
-
-Tabs.Status:AddButton({
-    Title       = "Restore All",
-    Description = "Undo every change and disconnect realtime cleanup.",
-    Callback    = function() applyPreset("restore") end,
-})
-
---=====================================================================
--- ABOUT TAB
---=====================================================================
-Tabs.About:AddParagraph({
-    Title   = "VANTA | Blox Fruits Lag Killer",
-    Content = "Built for Delta Executor (PC + Mobile).\n"
-        .. "Tuned for Blox Fruits: Sea 3 effects, fruit auras, awakening FX, "
-        .. "Castle on the Sea, Haunted Castle and Kitsune island particles.\n\n"
-        .. "All changes are client-side only. No server modification. "
-        .. "Use Restore to return everything to its original state.",
-})
-
-Tabs.About:AddParagraph({
-    Title   = "Controls",
-    Content = "Tap the floating VANTA button to hide or restore this interface.\n"
-        .. "Drag the floating button anywhere on screen.",
-})
-
-Tabs.About:AddParagraph({
-    Title   = "Note on Fluent source",
-    Content = "The UI library is fetched once and cached to 'vanta_fluent.lua'. "
-        .. "The SHA256 of the loaded source is printed to the console so you can "
-        .. "detect any change between runs. For maximum safety, pin FLUENT_URL "
-        .. "to a specific release tag or inline the source.",
-})
-
---=====================================================================
--- INIT
---=====================================================================
-updateStatus()
-task.delay(0.4, function()
-    notify("VANTA", "Ready. Choose a mode or tap the floating button.")
-end)
+print("OBSIDIAN DELTA v2.2 loaded successfully.")
