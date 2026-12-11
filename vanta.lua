@@ -1,4 +1,3 @@
-
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local Workspace = game:GetService("Workspace")
@@ -7,1035 +6,1081 @@ local Stats = game:GetService("Stats")
 local CoreGui = game:GetService("CoreGui")
 
 local Player = Players.LocalPlayer
-local PlayerGui = Player:WaitForChild("PlayerGui")
-local ENV = (getgenv and getgenv()) or _G
-
-if ENV.OBSIDIAN_CLEANUP then
-    pcall(ENV.OBSIDIAN_CLEANUP)
-end
-
-local IsBloxFruits =
-    game.GameId == 994732206
-    or game.PlaceId == 2753915549
-    or game.PlaceId == 4442272183
-    or game.PlaceId == 7449423635
-
-local Profiles = {
-    Universal = {
-        Effects = 65,
-        Shadows = 60,
-        Textures = 65,
-        Particles = 60
-    },
-
-    BloxFruits = {
-        Effects = 30,
-        Shadows = 20,
-        Textures = 40,
-        Particles = 25
-    },
-
-    Strong = {
-        Effects = 35,
-        Shadows = 25,
-        Textures = 35,
-        Particles = 25
-    },
-
-    Maximum = {
-        Effects = 15,
-        Shadows = 10,
-        Textures = 20,
-        Particles = 10
-    }
+local VERSION = "8.4"
+local GAME_ID = 994732206
+local BLOX_FRUITS_PLACES = {
+    [2753915549] = true,
+    [4442272183] = true,
+    [7449423635] = true
 }
 
 local Config = {
-    Profile = IsBloxFruits and "BloxFruits" or "Universal",
-    Effects = 0,
-    Shadows = 0,
-    Textures = 0,
-    Particles = 0,
-    EngineEnabled = true,
+    Profile = "Balanced",
+    FPSMode = "Default",
+    Effects = 50,
+    Shadows = 50,
+    Textures = 50,
+    Particles = 50,
     Adaptive = true,
+    EngineEnabled = true,
     NetworkMonitor = true,
-    FPSMode = "120",
     MonitorVisible = true,
-    AdaptiveScale = 1,
-    MinScale = 0.45,
-    BatchSize = 150,
-    AdaptiveInterval = 6
+    MainVisible = true
 }
+
+if game.GameId == GAME_ID or BLOX_FRUITS_PLACES[game.PlaceId] == true then
+    Config.Profile = "BloxFruits"
+    Config.Effects = 25
+    Config.Shadows = 20
+    Config.Textures = 30
+    Config.Particles = 15
+end
 
 local Runtime = {
     Alive = true,
-    Connections = {},
-    Original = setmetatable({}, {__mode = "k"}),
-    Tracked = setmetatable({}, {__mode = "k"}),
     FPS = 0,
-    Ping = "N/A",
-    PingNumber = nil,
-    FrameTime = 0,
-    NetworkStatus = "Checking",
-    LastAdaptive = 0,
+    FrameInterval = 0,
+    Ping = nil,
+    Jitter = nil,
+    AveragePing = nil,
+    ReceiveKbps = nil,
+    SendKbps = nil,
+    PingSamples = {},
+    LastPing = nil,
+    AdaptiveLevel = 0,
+    AdaptiveCandidate = nil,
+    AdaptiveCandidateCount = 0,
+    LastAdaptiveTransition = 0,
+    ObjectQueue = {},
+    QueueHead = 1,
+    QueueTail = 0,
+    Queued = setmetatable({}, {__mode = "k"}),
+    Original = setmetatable({}, {__mode = "k"}),
+    Connections = {},
+    RefreshRevision = 0,
+    FPSCapOriginal = nil,
+    FPSCapCaptured = false,
+    FPSCapWasModified = false,
+    MainWindow = nil,
     Rayfield = nil,
-    Window = nil,
-    RayfieldVisible = true,
-    InitialScanComplete = false,
-    RefreshRunning = false,
-    RefreshPending = false
+    MonitorGui = nil,
+    MonitorFrame = nil,
+    MonitorLabels = {},
+    MainVisible = true
 }
 
-local function cleanupConnections()
-    for _, connection in ipairs(Runtime.Connections) do
-        pcall(function()
-            connection:Disconnect()
-        end)
+local function safeCall(callback, ...)
+    local ok, result = pcall(callback, ...)
+    if ok then
+        return true, result
     end
-
-    table.clear(Runtime.Connections)
+    return false, result
 end
 
-local function restoreObject(object)
-    local properties = Runtime.Original[object]
+local function connect(signal, callback)
+    local ok, connection = safeCall(function()
+        return signal:Connect(callback)
+    end)
+    if ok and connection then
+        table.insert(Runtime.Connections, connection)
+        return connection
+    end
+    return nil
+end
 
+local function notify(title, message, duration)
+    if Runtime.Rayfield and type(Runtime.Rayfield.Notify) == "function" then
+        safeCall(function()
+            Runtime.Rayfield:Notify({
+                Title = title,
+                Content = message,
+                Duration = duration or 4
+            })
+        end)
+    end
+end
+
+local function getBloxFruits()
+    return game.GameId == GAME_ID or BLOX_FRUITS_PLACES[game.PlaceId] == true
+end
+
+local function remember(instance, property)
+    if not instance then
+        return
+    end
+    local ok, value = safeCall(function()
+        return instance[property]
+    end)
+    if not ok then
+        return
+    end
+    local properties = Runtime.Original[instance]
+    if not properties then
+        properties = {}
+        Runtime.Original[instance] = properties
+    end
+    if properties[property] == nil then
+        properties[property] = {
+            Value = value,
+            Captured = true
+        }
+    end
+end
+
+local function setProperty(instance, property, value)
+    if not instance then
+        return
+    end
+    remember(instance, property)
+    safeCall(function()
+        instance[property] = value
+    end)
+end
+
+local function restoreInstance(instance)
+    local properties = Runtime.Original[instance]
     if not properties then
         return
     end
-
-    for property, entry in pairs(properties) do
-        pcall(function()
-            object[property] = entry.Value
-        end)
+    for property, record in pairs(properties) do
+        if record.Captured then
+            safeCall(function()
+                instance[property] = record.Value
+            end)
+        end
     end
-
-    Runtime.Original[object] = nil
+    Runtime.Original[instance] = nil
 end
 
 local function restoreAll()
-    for object in pairs(Runtime.Original) do
-        restoreObject(object)
+    local instances = {}
+    for instance in pairs(Runtime.Original) do
+        instances[#instances + 1] = instance
     end
+    for _, instance in ipairs(instances) do
+        restoreInstance(instance)
+    end
+end
+
+local function qualityFactor(value)
+    return math.clamp(value / 100, 0, 1)
+end
+
+local function applyObject(instance)
+    if not Runtime.Alive or not Config.EngineEnabled or not instance then
+        return
+    end
+    local checkOk, isDescendant = safeCall(function()
+        return instance:IsDescendantOf(Workspace)
+    end)
+    if not checkOk or isDescendant ~= true then
+        return
+    end
+
+    local effects = qualityFactor(Config.Effects)
+    local shadows = qualityFactor(Config.Shadows)
+    local textures = qualityFactor(Config.Textures)
+    local adaptiveReduction = Runtime.AdaptiveLevel * 0.12
+
+    if instance:IsA("ParticleEmitter") or instance:IsA("Trail") or instance:IsA("Beam") then
+        local current = Config.Particles
+        local factor = math.clamp(qualityFactor(current) - adaptiveReduction, 0, 1)
+        if instance:IsA("ParticleEmitter") then
+            local ok, rate = safeCall(function()
+                return instance.Rate
+            end)
+            if ok then
+                remember(instance, "Rate")
+                local properties = Runtime.Original[instance]
+                local originalRate = rate
+                if properties and properties.Rate and properties.Rate.Captured then
+                    originalRate = properties.Rate.Value
+                end
+                safeCall(function()
+                    instance.Rate = originalRate * factor
+                end)
+            end
+        elseif instance:IsA("Trail") or instance:IsA("Beam") then
+            remember(instance, "Enabled")
+            local properties = Runtime.Original[instance]
+            local originalEnabled = true
+            if properties and properties.Enabled and properties.Enabled.Captured then
+                originalEnabled = properties.Enabled.Value == true
+            end
+            safeCall(function()
+                instance.Enabled = originalEnabled and factor > 0.08
+            end)
+        end
+    elseif instance:IsA("BasePart") then
+        if shadows < 0.35 or Runtime.AdaptiveLevel >= 2 then
+            setProperty(instance, "CastShadow", false)
+        end
+        if textures < 0.25 and instance:IsA("MeshPart") then
+            setProperty(instance, "RenderFidelity", Enum.RenderFidelity.Performance)
+        end
+    elseif instance:IsA("Decal") or instance:IsA("Texture") then
+        if textures < 0.2 then
+            setProperty(instance, "Transparency", 1)
+        end
+    elseif instance:IsA("PostEffect") then
+        if effects < 0.25 or Runtime.AdaptiveLevel >= 3 then
+            setProperty(instance, "Enabled", false)
+        end
+     end
+end
+
+local function resetObjectQueue()
+    Runtime.ObjectQueue = {}
+    Runtime.QueueHead = 1
+    Runtime.QueueTail = 0
+    Runtime.Queued = setmetatable({}, {__mode = "k"})
+end
+
+local function queueObject(instance, revision)
+    if not Runtime.Alive or not Config.EngineEnabled or not instance then
+        return
+    end
+    revision = revision or Runtime.RefreshRevision
+    if Runtime.Queued[instance] == revision then
+        return
+    end
+    Runtime.Queued[instance] = revision
+    Runtime.QueueTail = Runtime.QueueTail + 1
+    Runtime.ObjectQueue[Runtime.QueueTail] = {
+        Instance = instance,
+        Revision = revision
+    }
+end
+
+local function processQueue(limit)
+    local processed = 0
+    while Runtime.QueueHead <= Runtime.QueueTail and processed < limit do
+        local entry = Runtime.ObjectQueue[Runtime.QueueHead]
+        Runtime.ObjectQueue[Runtime.QueueHead] = nil
+        Runtime.QueueHead = Runtime.QueueHead + 1
+
+        if entry and entry.Instance then
+            local instance = entry.Instance
+            if Runtime.Queued[instance] == entry.Revision then
+                Runtime.Queued[instance] = nil
+            end
+            if Runtime.Alive and Config.EngineEnabled and entry.Revision == Runtime.RefreshRevision then
+                applyObject(instance)
+            end
+        end
+        processed = processed + 1
+    end
+    if Runtime.QueueHead > Runtime.QueueTail then
+        resetObjectQueue()
+    end
+end
+
+local function refreshAll()
+    if not Runtime.Alive or not Config.EngineEnabled then
+        return
+    end
+    Runtime.RefreshRevision = Runtime.RefreshRevision + 1
+    local revision = Runtime.RefreshRevision
+    resetObjectQueue()
+    task.spawn(function()
+        local descendants = Workspace:GetDescendants()
+        for _, instance in ipairs(descendants) do
+            if not Runtime.Alive or not Config.EngineEnabled or revision ~= Runtime.RefreshRevision then
+                return
+            end
+            queueObject(instance, revision)
+            if Runtime.QueueTail - Runtime.QueueHead > 400 then
+                task.wait()
+            end
+        end
+    end)
+end
+
+local function applyLighting()
+    if not Config.EngineEnabled then
+        return
+    end
+    local shadowFactor = qualityFactor(Config.Shadows)
+    if shadowFactor < 0.3 or Runtime.AdaptiveLevel >= 2 then
+        remember(Lighting, "GlobalShadows")
+        safeCall(function()
+            Lighting.GlobalShadows = false
+        end)
+    end
+    if Config.Effects < 20 or Runtime.AdaptiveLevel >= 3 then
+        remember(Lighting, "FogEnd")
+        safeCall(function()
+            Lighting.FogEnd = 100000
+        end)
+    end
+end
+
+local function setEngine(enabled)
+    Config.EngineEnabled = enabled
+    Runtime.AdaptiveCandidate = nil
+    Runtime.AdaptiveCandidateCount = 0
+    Runtime.LastAdaptiveTransition = os.clock()
+
+    if enabled then
+        Runtime.AdaptiveLevel = 0
+        applyLighting()
+        refreshAll()
+        notify("OBSIDIAN", "Performance engine enabled.")
+    else
+        Runtime.RefreshRevision = Runtime.RefreshRevision + 1
+        resetObjectQueue()
+        restoreAll()
+        Runtime.AdaptiveLevel = 0
+        notify("OBSIDIAN", "Original visual settings restored.")
+    end
+end
+
+local function applyFPSMode(mode)
+    Config.FPSMode = mode
+    if not Runtime.FPSCapCaptured and not Runtime.FPSCapWasModified and type(getfpscap) == "function" then
+        local ok, value = safeCall(getfpscap)
+        if ok and type(value) == "number" then
+            Runtime.FPSCapOriginal = value
+            Runtime.FPSCapCaptured = true
+        end
+    end
+
+    if type(setfpscap) ~= "function" then
+        notify("FPS", "This executor does not expose setfpscap.")
+        return
+    end
+
+    local cap
+    if mode == "90" then
+        cap = 90
+    elseif mode == "120" then
+        cap = 120
+    elseif mode == "Unlimited" then
+        cap = 999
+    elseif mode == "Default" then
+        cap = Runtime.FPSCapOriginal
+    end
+
+    if cap then
+        if mode ~= "Default" and not Runtime.FPSCapCaptured then
+            notify("FPS", "Original cap unavailable; this change may not be restorable automatically.")
+        end
+        local ok = safeCall(setfpscap, cap)
+        if not ok then
+            notify("FPS", "The executor rejected the FPS cap.")
+        elseif mode ~= "Default" then
+            Runtime.FPSCapWasModified = true
+        end
+    elseif mode == "Default" then
+        notify("FPS", "Original FPS cap could not be read; no change was made.")
+    end
+end
+
+local function readPing()
+    local ok, seconds = safeCall(function()
+        return Player:GetNetworkPing()
+    end)
+    if ok and type(seconds) == "number" then
+        return math.max(0, seconds * 1000)
+    end
+    return nil
+end
+
+local function readStat(path)
+    local current = Stats
+    for part in string.gmatch(path, "[^%.]+") do
+        local ok, nextValue = safeCall(function()
+            return current:FindFirstChild(part)
+        end)
+        if not ok or not nextValue then
+            return nil
+        end
+        current = nextValue
+    end
+    local ok, value = safeCall(function()
+        return current:GetValue()
+    end)
+    if ok and type(value) == "number" then
+        return value
+    end
+    local okString, stringValue = safeCall(function()
+        return current:GetValueString()
+    end)
+    if okString and type(stringValue) == "string" then
+        return tonumber(string.match(stringValue, "[%d%.]+"))
+    end
+    return nil
+end
+
+local function updateNetwork()
+    if not Config.NetworkMonitor then
+        Runtime.Ping = nil
+        Runtime.Jitter = nil
+        Runtime.AveragePing = nil
+        Runtime.ReceiveKbps = nil
+        Runtime.SendKbps = nil
+        Runtime.LastPing = nil
+        Runtime.PingSamples = {}
+        return
+    end
+
+    local ping = readPing()
+    Runtime.Ping = ping
+    if ping then
+        if Runtime.LastPing then
+            Runtime.Jitter = math.abs(ping - Runtime.LastPing)
+        end
+        Runtime.LastPing = ping
+        table.insert(Runtime.PingSamples, ping)
+        if #Runtime.PingSamples > 12 then
+            table.remove(Runtime.PingSamples, 1)
+        end
+        local total = 0
+        for _, sample in ipairs(Runtime.PingSamples) do
+            total = total + sample
+        end
+        Runtime.AveragePing = total / #Runtime.PingSamples
+    end
+
+    Runtime.ReceiveKbps = readStat("Network.ServerStatsItem.DataReceiveKbps")
+    Runtime.SendKbps = readStat("Network.ServerStatsItem.DataSendKbps")
+end
+
+local function formatNumber(value, suffix)
+    if type(value) ~= "number" then
+        return "--"
+    end
+    return string.format("%.1f%s", value, suffix or "")
+end
+
+local function createMonitor()
+    local gui = Instance.new("ScreenGui")
+    gui.Name = "OBSIDIAN_Monitor"
+    gui.ResetOnSpawn = false
+    gui.IgnoreGuiInset = false
+    gui.DisplayOrder = 999
+    gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+
+    local parent
+    local ok = pcall(function()
+        parent = gethui()
+    end)
+    if not ok or not parent then
+        parent = CoreGui
+    end
+    gui.Parent = parent
+
+    local frame = Instance.new("Frame")
+    frame.Name = "Monitor"
+    frame.Size = UDim2.fromOffset(218, 158)
+    frame.Position = UDim2.new(0, 12, 0, 48)
+    frame.BackgroundColor3 = Color3.fromRGB(12, 12, 14)
+    frame.BackgroundTransparency = 0.24
+    frame.BorderSizePixel = 0
+    frame.Parent = gui
+
+    local corner = Instance.new("UICorner")
+    corner.CornerRadius = UDim.new(0, 9)
+    corner.Parent = frame
+
+    local stroke = Instance.new("UIStroke")
+    stroke.Color = Color3.fromRGB(235, 235, 235)
+    stroke.Transparency = 0.72
+    stroke.Thickness = 1
+    stroke.Parent = frame
+
+    local title = Instance.new("TextLabel")
+    title.Size = UDim2.new(1, -16, 0, 24)
+    title.Position = UDim2.fromOffset(8, 5)
+    title.BackgroundTransparency = 1
+    title.Text = "OBSIDIAN  /  MONITOR"
+    title.TextColor3 = Color3.fromRGB(245, 245, 245)
+    title.TextSize = 11
+    title.Font = Enum.Font.GothamBold
+    title.TextXAlignment = Enum.TextXAlignment.Left
+    title.Parent = frame
+
+    local function makeLine(name, y)
+        local label = Instance.new("TextLabel")
+        label.Name = name
+        label.Size = UDim2.new(1, -16, 0, 19)
+        label.Position = UDim2.fromOffset(8, y)
+        label.BackgroundTransparency = 1
+        label.Text = name .. ": --"
+        label.TextColor3 = Color3.fromRGB(215, 215, 215)
+        label.TextSize = 11
+        label.Font = Enum.Font.GothamMedium
+        label.TextXAlignment = Enum.TextXAlignment.Left
+        label.Parent = frame
+        Runtime.MonitorLabels[name] = label
+    end
+
+    makeLine("FPS", 32)
+    makeLine("Frame Interval", 53)
+    makeLine("Ping", 74)
+    makeLine("Jitter", 95)
+    makeLine("Receive", 116)
+    makeLine("Send", 137)
+
+    Runtime.MonitorGui = gui
+    Runtime.MonitorFrame = frame
+end
+
+local function updateMonitor()
+    if not Runtime.MonitorGui or not Runtime.MonitorGui.Parent then
+        return
+    end
+    local labels = Runtime.MonitorLabels
+    if labels.FPS then
+        labels.FPS.Text = "FPS: " .. tostring(math.floor(Runtime.FPS + 0.5))
+    end
+    if labels["Frame Interval"] then
+        labels["Frame Interval"].Text = "Frame Interval: " .. formatNumber(Runtime.FrameInterval, " ms")
+    end
+    if labels.Ping then
+        labels.Ping.Text = "Ping: " .. formatNumber(Runtime.Ping, " ms")
+    end
+    if labels.Jitter then
+        labels.Jitter.Text = "Jitter: " .. formatNumber(Runtime.Jitter, " ms")
+    end
+    if labels.Receive then
+        labels.Receive.Text = "Receive: " .. formatNumber(Runtime.ReceiveKbps, " kbps")
+    end
+    if labels.Send then
+        labels.Send.Text = "Send: " .. formatNumber(Runtime.SendKbps, " kbps")
+    end
+    local frame = Runtime.MonitorFrame
+    if frame and frame.Parent then
+        safeCall(function()
+            frame.Visible = Config.MonitorVisible == true
+        end)
+    end
+    safeCall(function()
+        Runtime.MonitorGui.Enabled = true
+    end)
+end
+
+local function setMainVisible(visible)
+    visible = visible == true
+
+    local library = Runtime.Rayfield
+    local window = Runtime.MainWindow
+    if not library then
+        notify("OBSIDIAN", "Rayfield is not available.")
+        return
+    end
+
+    if type(library.IsVisible) == "function" then
+        local stateOk, currentState = safeCall(function()
+            return library:IsVisible()
+        end)
+        if stateOk and type(currentState) == "boolean" then
+            Runtime.MainVisible = currentState
+        end
+    end
+
+    if Runtime.MainVisible == visible then
+        return
+    end
+
+    local methods = {
+        {object = library, name = "SetVisibility"},
+        {object = window, name = "SetVisibility"}
+    }
+
+    for _, entry in ipairs(methods) do
+        if entry.object and type(entry.object[entry.name]) == "function" then
+            local ok = safeCall(function()
+                entry.object[entry.name](entry.object, visible)
+            end)
+            if ok then
+                Runtime.MainVisible = visible
+                return
+            end
+        end
+    end
+
+    notify("OBSIDIAN", "This Rayfield build does not expose a working visibility method. Use its K keybind.")
+end
+
+local function createFloatingButton()
+    local gui = Runtime.MonitorGui
+    if not gui then
+        return
+    end
+
+    local button = Instance.new("TextButton")
+    button.Name = "OBSIDIAN_Toggle"
+    button.Size = UDim2.fromOffset(38, 38)
+    button.Position = UDim2.new(0, 12, 0, 220)
+    button.BackgroundColor3 = Color3.fromRGB(15, 15, 17)
+    button.BackgroundTransparency = 0.12
+    button.BorderSizePixel = 0
+    button.Text = "O"
+    button.TextColor3 = Color3.fromRGB(255, 255, 255)
+    button.TextSize = 18
+    button.Font = Enum.Font.GothamBold
+    button.Parent = gui
+
+    local corner = Instance.new("UICorner")
+    corner.CornerRadius = UDim.new(1, 0)
+    corner.Parent = button
+
+    local stroke = Instance.new("UIStroke")
+    stroke.Color = Color3.fromRGB(240, 240, 240)
+    stroke.Transparency = 0.55
+    stroke.Parent = button
+
+    connect(button.Activated, function()
+        setMainVisible(not Runtime.MainVisible)
+    end)
+end
+
+local function setProfile(profile)
+    Config.Profile = profile
+    local profiles = {
+        Universal = {Effects = 55, Shadows = 55, Textures = 55, Particles = 55},
+        Balanced = {Effects = 45, Shadows = 45, Textures = 50, Particles = 45},
+        Strong = {Effects = 30, Shadows = 25, Textures = 35, Particles = 25},
+        Maximum = {Effects = 10, Shadows = 0, Textures = 10, Particles = 5},
+        BloxFruits = {Effects = 25, Shadows = 20, Textures = 30, Particles = 15}
+    }
+    local selected = profiles[profile] or profiles.Balanced
+    Config.Effects = selected.Effects
+    Config.Shadows = selected.Shadows
+    Config.Textures = selected.Textures
+    Config.Particles = selected.Particles
+    if Config.EngineEnabled then
+        restoreAll()
+        applyLighting()
+        refreshAll()
+    end
+    notify("Profile", profile .. " profile applied.")
+end
+
+local function updateAdaptive()
+    if not Config.Adaptive or not Config.EngineEnabled or Runtime.FPS <= 0 then
+        Runtime.AdaptiveCandidate = nil
+        Runtime.AdaptiveCandidateCount = 0
+        return
+    end
+
+    local fps = Runtime.FPS
+    local current = Runtime.AdaptiveLevel
+    local target = current
+
+    if current == 0 then
+        if fps < 50 then
+            target = 1
+        end
+    elseif current == 1 then
+        if fps < 35 then
+            target = 2
+        elseif fps > 62 then
+            target = 0
+        end
+    elseif current == 2 then
+        if fps < 20 then
+            target = 3
+        elseif fps > 46 then
+            target = 1
+        end
+    elseif current == 3 then
+        if fps > 29 then
+            target = 2
+        end
+    end
+
+    if target == current then
+        Runtime.AdaptiveCandidate = nil
+        Runtime.AdaptiveCandidateCount = 0
+        return
+    end
+
+    if Runtime.AdaptiveCandidate ~= target then
+        Runtime.AdaptiveCandidate = target
+        Runtime.AdaptiveCandidateCount = 1
+        return
+    end
+
+    Runtime.AdaptiveCandidateCount = Runtime.AdaptiveCandidateCount + 1
+    local now = os.clock()
+    if Runtime.AdaptiveCandidateCount >= 3 and now - Runtime.LastAdaptiveTransition >= 4 then
+        Runtime.AdaptiveLevel = target
+        Runtime.LastAdaptiveTransition = now
+        Runtime.AdaptiveCandidate = nil
+        Runtime.AdaptiveCandidateCount = 0
+        restoreAll()
+        applyLighting()
+        refreshAll()
+    end
+end
+
+local function createRayfield()
+    local commit = "a2c3063cc1e54db522dac4ab837b0a35a0da5ed0"
+    local source = "https://raw.githubusercontent.com/SiriusSoftwareLtd/Rayfield/" .. commit .. "/source.lua"
+
+    if type(loadstring) ~= "function" then
+        error("This executor does not provide loadstring.")
+    end
+
+    if type(getgenv) == "function" then
+        local envOk, env = safeCall(getgenv)
+        if envOk and type(env) == "table" then
+            env.DISABLE_RAYFIELD_REQUESTS = true
+            env.RAYFIELD_ANALYTICS = false
+        end
+    end
+
+    local fetchOk, sourceCode = safeCall(function()
+        return game:HttpGet(source)
+    end)
+
+    if not fetchOk or type(sourceCode) ~= "string" or #sourceCode < 1000 then
+        error("Rayfield source download failed or returned invalid content.")
+    end
+
+    local compileOk, loader = safeCall(function()
+        return loadstring(sourceCode)
+    end)
+
+    if not compileOk or type(loader) ~= "function" then
+        error("Rayfield source compilation failed.")
+    end
+
+    local executeOk, library = safeCall(loader)
+    if not executeOk or type(library) ~= "table" or type(library.CreateWindow) ~= "function" then
+        error("Rayfield initialization failed or returned an incompatible library.")
+    end
+
+    Runtime.Rayfield = library
+    local window = library:CreateWindow({
+        Name = "OBSIDIAN",
+        LoadingTitle = "OBSIDIAN",
+        LoadingSubtitle = "Performance Suite " .. VERSION,
+        ConfigurationSaving = {
+            Enabled = false
+        },
+        Discord = {
+            Enabled = false
+        },
+        KeySystem = false,
+        ShowText = "O",
+        ToggleUIKeybind = "K",
+        Theme = "Default",
+        DisableRayfieldPrompts = true,
+        DisableBuildWarnings = true
+    })
+    if not window then
+        error("Rayfield CreateWindow returned no window.")
+    end
+    Runtime.MainWindow = window
+
+    local home = window:CreateTab("Home", 4483362458)
+    local performance = window:CreateTab("Performance", 7733960981)
+    local network = window:CreateTab("Network", 7734053495)
+    local monitor = window:CreateTab("Monitor", 7734053495)
+    local diagnostics = window:CreateTab("Diagnostics", 7734053495)
+    local settings = window:CreateTab("Settings", 7734053495)
+
+    if not home or not performance or not network or not monitor or not diagnostics or not settings then
+        error("Rayfield failed to create one or more tabs.")
+    end
+
+    home:CreateSection("OBSIDIAN")
+    home:CreateLabel("Version " .. VERSION)
+    home:CreateLabel(getBloxFruits() and "Blox Fruits detected" or "Universal mode")
+    home:CreateToggle({
+        Name = "Performance Engine",
+        CurrentValue = Config.EngineEnabled,
+        Flag = "EngineEnabled",
+        Callback = function(value)
+            setEngine(value)
+        end
+    })
+    home:CreateButton({
+        Name = "Re-scan Workspace",
+        Callback = function()
+            if Config.EngineEnabled then
+                refreshAll()
+            end
+        end
+    })
+
+    performance:CreateSection("Profiles")
+    performance:CreateDropdown({
+        Name = "Optimization Profile",
+        Options = {"Universal", "Balanced", "Strong", "Maximum", "BloxFruits"},
+        CurrentOption = {Config.Profile},
+        MultipleOptions = false,
+        Flag = "Profile",
+        Callback = function(value)
+            local selected = type(value) == "table" and value[1] or value
+            if selected then
+                setProfile(selected)
+            end
+        end
+    })
+    performance:CreateDropdown({
+        Name = "FPS Limit",
+        Options = {"Default", "90", "120", "Unlimited"},
+        CurrentOption = {Config.FPSMode},
+        MultipleOptions = false,
+        Flag = "FPSMode",
+        Callback = function(value)
+            local selected = type(value) == "table" and value[1] or value
+            if selected then
+                applyFPSMode(selected)
+            end
+        end
+    })
+    performance:CreateSlider({
+        Name = "Effects",
+        Range = {0, 100},
+        Increment = 5,
+        Suffix = "%",
+        CurrentValue = Config.Effects,
+        Flag = "Effects",
+        Callback = function(value)
+            Config.Effects = value
+            if Config.EngineEnabled then
+                restoreAll()
+                applyLighting()
+                refreshAll()
+            end
+        end
+    })
+    performance:CreateSlider({
+        Name = "Shadows",
+        Range = {0, 100},
+        Increment = 5,
+        Suffix = "%",
+        CurrentValue = Config.Shadows,
+        Flag = "Shadows",
+        Callback = function(value)
+            Config.Shadows = value
+            if Config.EngineEnabled then
+                restoreAll()
+                applyLighting()
+                refreshAll()
+            end
+        end
+    })
+    performance:CreateSlider({
+        Name = "Textures",
+        Range = {0, 100},
+        Increment = 5,
+        Suffix = "%",
+        CurrentValue = Config.Textures,
+        Flag = "Textures",
+        Callback = function(value)
+            Config.Textures = value
+            if Config.EngineEnabled then
+                restoreAll()
+                applyLighting()
+                refreshAll()
+            end
+        end
+    })
+    performance:CreateSlider({
+        Name = "Particles",
+        Range = {0, 100},
+        Increment = 5,
+        Suffix = "%",
+        CurrentValue = Config.Particles,
+        Flag = "Particles",
+        Callback = function(value)
+            Config.Particles = value
+            if Config.EngineEnabled then
+                restoreAll()
+                applyLighting()
+                refreshAll()
+            end
+        end
+    })
+    performance:CreateToggle({
+        Name = "Hybrid Adaptive Optimization",
+        CurrentValue = Config.Adaptive,
+        Flag = "Adaptive",
+        Callback = function(value)
+            Config.Adaptive = value
+            Runtime.AdaptiveCandidate = nil
+            Runtime.AdaptiveCandidateCount = 0
+            Runtime.LastAdaptiveTransition = os.clock()
+            if not value then
+                Runtime.AdaptiveLevel = 0
+                if Config.EngineEnabled then
+                    restoreAll()
+                    applyLighting()
+                    refreshAll()
+                end
+            end
+        end
+    })
+
+    network:CreateSection("Network Monitor")
+    network:CreateToggle({
+        Name = "Enable Network Monitor",
+        CurrentValue = Config.NetworkMonitor,
+        Flag = "NetworkMonitor",
+        Callback = function(value)
+            Config.NetworkMonitor = value
+            if not value then
+                updateNetwork()
+            end
+        end
+    })
+    network:CreateLabel("Monitoring only. It cannot change ISP routing or guarantee lower ping.")
+    network:CreateLabel("Receive/Send rates depend on available Roblox Stats counters.")
+
+    monitor:CreateSection("Overlay")
+    monitor:CreateToggle({
+        Name = "Show Monitor",
+        CurrentValue = Config.MonitorVisible,
+        Flag = "MonitorVisible",
+        Callback = function(value)
+            Config.MonitorVisible = value
+            updateMonitor()
+        end
+    })
+    monitor:CreateLabel("The O button toggles the main Rayfield window.")
+
+    diagnostics:CreateSection("Session Diagnostics")
+    diagnostics:CreateButton({
+        Name = "Refresh Diagnostics",
+        Callback = function()
+            notify("Diagnostics", "FPS " .. tostring(math.floor(Runtime.FPS)) .. " | Ping " .. formatNumber(Runtime.Ping, " ms"))
+        end
+    })
+    diagnostics:CreateButton({
+        Name = "Restore Visual Settings",
+        Callback = function()
+            restoreAll()
+            if Config.EngineEnabled then
+                refreshAll()
+                notify("Diagnostics", "Original values restored, then current profile reapplied.")
+            else
+                notify("Diagnostics", "Captured visual settings restored.")
+            end
+        end
+    })
+
+    settings:CreateSection("Session")
+    settings:CreateButton({
+        Name = "Reset Profile",
+        Callback = function()
+            setProfile("Balanced")
+        end
+    })
+    settings:CreateLabel("Settings are session-only. No configuration is saved.")
+    return window
 end
 
 local function cleanup()
     if not Runtime.Alive then
         return
     end
-
     Runtime.Alive = false
-    Config.EngineEnabled = false
+    Runtime.RefreshRevision = Runtime.RefreshRevision + 1
+    resetObjectQueue()
 
-    cleanupConnections()
+    for _, connection in ipairs(Runtime.Connections) do
+        safeCall(function()
+            connection:Disconnect()
+        end)
+    end
+    Runtime.Connections = {}
+
     restoreAll()
 
-    pcall(function()
-        if Runtime.Rayfield then
+    if Runtime.FPSCapCaptured and Runtime.FPSCapWasModified and Runtime.FPSCapOriginal and type(setfpscap) == "function" then
+        safeCall(setfpscap, Runtime.FPSCapOriginal)
+    end
+
+    if Runtime.MonitorGui then
+        safeCall(function()
+            Runtime.MonitorGui:Destroy()
+        end)
+    end
+    Runtime.MonitorGui = nil
+    Runtime.MonitorFrame = nil
+    Runtime.MonitorLabels = {}
+
+    if Runtime.Rayfield and type(Runtime.Rayfield.Destroy) == "function" then
+        safeCall(function()
             Runtime.Rayfield:Destroy()
-        end
-    end)
-
-    pcall(function()
-        local gui = PlayerGui:FindFirstChild("OBSIDIAN_MAIN")
-        if gui then
-            gui:Destroy()
-        end
-    end)
-
-    pcall(function()
-        local gui = PlayerGui:FindFirstChild("OBSIDIAN_MONITOR")
-        if gui then
-            gui:Destroy()
-        end
-    end)
-
-    ENV.OBSIDIAN_CLEANUP = nil
-end
-
-ENV.OBSIDIAN_CLEANUP = cleanup
-
-local function safe(callback, ...)
-    local args = {...}
-
-    local ok, result = pcall(function()
-        return callback(table.unpack(args))
-    end)
-
-    if not ok then
-        warn("[OBSIDIAN] " .. tostring(result))
-    end
-
-    return ok, result
-end
-
-local function connect(signal, callback)
-    local ok, connection = pcall(function()
-        return signal:Connect(callback)
-    end)
-
-    if ok and connection then
-        table.insert(Runtime.Connections, connection)
-    end
-
-    return connection
-end
-
-local function clamp(value, minimum, maximum)
-    return math.max(minimum, math.min(maximum, value))
-end
-
-local function scaled(value)
-    return clamp(value * Config.AdaptiveScale, 0, 100)
-end
-
-local function applyProfileValues(name)
-    local profile = Profiles[name]
-
-    if not profile then
-        return false
-    end
-
-    Config.Profile = name
-    Config.Effects = profile.Effects
-    Config.Shadows = profile.Shadows
-    Config.Textures = profile.Textures
-    Config.Particles = profile.Particles
-    Config.AdaptiveScale = 1
-
-    return true
-end
-
-applyProfileValues(Config.Profile)
-
-local function getOriginal(object, property)
-    if not object then
-        return nil
-    end
-
-    local properties = Runtime.Original[object]
-
-    if not properties then
-        properties = {}
-        Runtime.Original[object] = properties
-    end
-
-    if properties[property] == nil then
-        local ok, value = pcall(function()
-            return object[property]
-        end)
-
-        if not ok then
-            return nil
-        end
-
-        properties[property] = {
-            Value = value
-        }
-    end
-
-    return properties[property].Value
-end
-
-local function optimizeObject(object)
-    if not Runtime.Alive or not Config.EngineEnabled or not object then
-        return
-    end
-
-    local effects = scaled(Config.Effects)
-    local shadows = scaled(Config.Shadows)
-    local textures = scaled(Config.Textures)
-    local particles = scaled(Config.Particles)
-
-    if object:IsA("PostEffect") then
-        local original = getOriginal(object, "Enabled")
-
-        if original ~= nil then
-            pcall(function()
-                object.Enabled = original and effects >= 10
-            end)
-        end
-    end
-
-    if object:IsA("ParticleEmitter") then
-        local originalRate = getOriginal(object, "Rate")
-        local originalEnabled = getOriginal(object, "Enabled")
-
-        if originalRate ~= nil then
-            pcall(function()
-                object.Rate = originalRate * particles / 100
-            end)
-        end
-
-        if originalEnabled ~= nil then
-            pcall(function()
-                object.Enabled = originalEnabled and particles >= 5
-            end)
-        end
-    end
-
-    if object:IsA("Trail") or object:IsA("Beam") then
-        local original = getOriginal(object, "Enabled")
-
-        if original ~= nil then
-            pcall(function()
-                object.Enabled = original and effects >= 10
-            end)
-        end
-    end
-
-    if object:IsA("PointLight")
-        or object:IsA("SpotLight")
-        or object:IsA("SurfaceLight") then
-
-        local original = getOriginal(object, "Enabled")
-
-        if original ~= nil then
-            pcall(function()
-                object.Enabled = original and effects >= 10
-            end)
-        end
-    end
-
-    if object:IsA("BasePart") then
-        local original = getOriginal(object, "CastShadow")
-
-        if original ~= nil then
-            pcall(function()
-                object.CastShadow = original and shadows >= 25
-            end)
-        end
-    end
-
-    if object:IsA("MeshPart") then
-        local original = getOriginal(object, "RenderFidelity")
-
-        if original ~= nil then
-            pcall(function()
-                if textures < 25 then
-                    object.RenderFidelity = Enum.RenderFidelity.Performance
-                else
-                    object.RenderFidelity = original
-                end
-            end)
-        end
-    end
-end
-
-local function optimizeLighting()
-    if not Config.EngineEnabled then
-        return
-    end
-
-    local original = getOriginal(Lighting, "GlobalShadows")
-
-    if original ~= nil then
-        pcall(function()
-            Lighting.GlobalShadows =
-                original and scaled(Config.Shadows) >= 25
         end)
     end
+    Runtime.MainWindow = nil
+    Runtime.Rayfield = nil
 end
 
-local function refreshTracked()
-    if not Runtime.Alive or not Config.EngineEnabled then
-        return
-    end
+local function start()
+    createMonitor()
+    createFloatingButton()
+    createRayfield()
 
-    if Runtime.RefreshRunning then
-        Runtime.RefreshPending = true
-        return
-    end
-
-    Runtime.RefreshRunning = true
-
-    task.spawn(function()
-        repeat
-            Runtime.RefreshPending = false
-
-            local count = 0
-
-            for object in pairs(Runtime.Tracked) do
-                if not Runtime.Alive or not Config.EngineEnabled then
-                    break
-                end
-
-                if object and object.Parent then
-                    safe(optimizeObject, object)
-                else
-                    Runtime.Tracked[object] = nil
-                end
-
-                count += 1
-
-                if count % Config.BatchSize == 0 then
-                    task.wait()
-                end
-            end
-
-            optimizeLighting()
-
-        until not Runtime.RefreshPending
-            or not Runtime.Alive
-            or not Config.EngineEnabled
-
-        Runtime.RefreshRunning = false
+    local renderSignal
+    local ok, signal = safeCall(function()
+        return RunService.PreRender
     end)
-end
-
-local function initialScan()
-    if Runtime.InitialScanComplete or not Config.EngineEnabled then
-        refreshTracked()
-        return
-    end
-
-    Runtime.InitialScanComplete = true
-
-    task.spawn(function()
-        local ok, descendants = pcall(function()
-            return Workspace:GetDescendants()
-        end)
-
-        if not ok then
-            warn("[OBSIDIAN] Workspace scan unavailable.")
-            return
-        end
-
-        local count = 0
-
-        for _, object in ipairs(descendants) do
-            if not Runtime.Alive or not Config.EngineEnabled then
-                break
-            end
-
-            if not Runtime.Tracked[object] then
-                Runtime.Tracked[object] = true
-                safe(optimizeObject, object)
-            end
-
-            count += 1
-
-            if count % Config.BatchSize == 0 then
-                task.wait()
-            end
-        end
-
-        optimizeLighting()
-    end)
-end
-
-local function setProfile(name)
-    if not applyProfileValues(name) then
-        return
-    end
-
-    refreshTracked()
-end
-
-local function setFPS(mode)
-    Config.FPSMode = tostring(mode)
-
-    if type(setfpscap) ~= "function" then
-        warn("[OBSIDIAN] FPS cap API unavailable.")
-        return
-    end
-
-    local cap = Config.FPSMode == "Unlimited"
-        and 999
-        or tonumber(Config.FPSMode)
-
-    if cap then
-        safe(setfpscap, cap)
-    end
-end
-
-local function readPing()
-    local ok, value = pcall(function()
-        return Stats.Network.ServerStatsItem["Data Ping"]:GetValueString()
-    end)
-
-    if not ok or not value then
-        return "N/A", nil
-    end
-
-    local textValue = tostring(value)
-    local number = tonumber(textValue:match("[%d%.]+"))
-
-    return textValue, number
-end
-
-local function updateNetwork()
-    if not Config.NetworkMonitor then
-        Runtime.NetworkStatus = "Disabled"
-        return
-    end
-
-    Runtime.Ping, Runtime.PingNumber = readPing()
-
-    local ping = Runtime.PingNumber
-
-    if not ping then
-        Runtime.NetworkStatus = "Unavailable"
-    elseif ping < 100 then
-        Runtime.NetworkStatus = "Good"
-    elseif ping < 180 then
-        Runtime.NetworkStatus = "Moderate"
-    elseif ping < 300 then
-        Runtime.NetworkStatus = "High"
+    if ok and signal then
+        renderSignal = signal
     else
-        Runtime.NetworkStatus = "Very High"
-    end
-end
-
-local function adaptiveUpdate()
-    if not Config.Adaptive or not Config.EngineEnabled then
-        return
+        renderSignal = RunService.RenderStepped
     end
 
-    local now = os.clock()
-
-    if now - Runtime.LastAdaptive < Config.AdaptiveInterval then
-        return
-    end
-
-    Runtime.LastAdaptive = now
-
-    local previous = Config.AdaptiveScale
-
-    if Runtime.FPS > 0 then
-        if Runtime.FPS < 25 then
-            Config.AdaptiveScale -= 0.10
-        elseif Runtime.FPS < 35 then
-            Config.AdaptiveScale -= 0.06
-        elseif Runtime.FPS < 45 then
-            Config.AdaptiveScale -= 0.03
-        elseif Runtime.FPS > 58 then
-            Config.AdaptiveScale += 0.025
+    connect(renderSignal, function(deltaTime)
+        if deltaTime and deltaTime > 0 then
+            Runtime.FrameInterval = deltaTime * 1000
+            Runtime.FPS = 1 / deltaTime
         end
-    end
-
-    Config.AdaptiveScale = clamp(
-        Config.AdaptiveScale,
-        Config.MinScale,
-        1
-    )
-
-    if math.abs(previous - Config.AdaptiveScale) >= 0.025 then
-        refreshTracked()
-    end
-end
-
-local function removeOldGui(name)
-    for _, root in ipairs({PlayerGui, CoreGui}) do
-        pcall(function()
-            local old = root:FindFirstChild(name)
-            if old then
-                old:Destroy()
-            end
-        end)
-    end
-end
-
-removeOldGui("OBSIDIAN_MAIN")
-removeOldGui("OBSIDIAN_MONITOR")
-
-local function createGui(name, order)
-    local gui = Instance.new("ScreenGui")
-    gui.Name = name
-    gui.ResetOnSpawn = false
-    gui.IgnoreGuiInset = false
-    gui.DisplayOrder = order
-    gui.Parent = PlayerGui
-    return gui
-end
-
-local function addCorner(object, radius)
-    local corner = Instance.new("UICorner")
-    corner.CornerRadius = UDim.new(0, radius)
-    corner.Parent = object
-end
-
-local MonitorGui = createGui("OBSIDIAN_MONITOR", 900)
-
-local Monitor = Instance.new("Frame")
-Monitor.Name = "Monitor"
-Monitor.Size = UDim2.fromOffset(165, 103)
-Monitor.Position = UDim2.fromOffset(10, 80)
-Monitor.BackgroundColor3 = Color3.fromRGB(5, 5, 5)
-Monitor.BackgroundTransparency = 0.2
-Monitor.BorderSizePixel = 0
-Monitor.Parent = MonitorGui
-
-addCorner(Monitor, 9)
-
-local MonitorStroke = Instance.new("UIStroke")
-MonitorStroke.Color = Color3.fromRGB(180, 180, 180)
-MonitorStroke.Transparency = 0.55
-MonitorStroke.Parent = Monitor
-
-local function createMonitorLabel(name, value, y, size)
-    local label = Instance.new("TextLabel")
-    label.Name = name
-    label.BackgroundTransparency = 1
-    label.Position = UDim2.fromOffset(9, y)
-    label.Size = UDim2.new(1, -18, 0, 17)
-    label.Font = Enum.Font.GothamMedium
-    label.TextColor3 = Color3.fromRGB(245, 245, 245)
-    label.TextSize = size or 11
-    label.TextXAlignment = Enum.TextXAlignment.Left
-    label.Text = value
-    label.Parent = Monitor
-    return label
-end
-
-createMonitorLabel("Title", "OBSIDIAN / LIVE", 5, 10)
-
-local FPSLabel = createMonitorLabel("FPS", "FPS: --", 25)
-local PingLabel = createMonitorLabel("PING", "PING: --", 43)
-local FrameLabel = createMonitorLabel("FRAME", "FRAME: -- ms", 61)
-local NetworkLabel = createMonitorLabel("NETWORK", "NET: CHECKING", 81, 10)
-
-local function setMonitorVisible(value)
-    Config.MonitorVisible = value
-    Monitor.Visible = value
-end
-
-local MainGui = createGui("OBSIDIAN_MAIN", 1000)
-
-local OButton = Instance.new("TextButton")
-OButton.Name = "OBSIDIAN_O"
-OButton.Size = UDim2.fromOffset(44, 44)
-OButton.Position = UDim2.new(0, 10, 0, 190)
-OButton.BackgroundColor3 = Color3.fromRGB(5, 5, 5)
-OButton.Text = "O"
-OButton.TextColor3 = Color3.fromRGB(255, 255, 255)
-OButton.TextSize = 23
-OButton.Font = Enum.Font.GothamBold
-OButton.BorderSizePixel = 0
-OButton.Parent = MainGui
-
-addCorner(OButton, 12)
-
-local OStroke = Instance.new("UIStroke")
-OStroke.Color = Color3.fromRGB(200, 200, 200)
-OStroke.Transparency = 0.3
-OStroke.Parent = OButton
-
-local function toggleMain()
-    if not Runtime.Rayfield then
-        return
-    end
-
-    Runtime.RayfieldVisible = not Runtime.RayfieldVisible
-
-    local ok = pcall(function()
-        Runtime.Rayfield:SetVisibility(Runtime.RayfieldVisible)
+        updateMonitor()
     end)
 
-    if not ok then
-        Runtime.RayfieldVisible = not Runtime.RayfieldVisible
-        warn("[OBSIDIAN] Rayfield visibility API failed.")
+    connect(Workspace.DescendantAdded, function(instance)
+        if Config.EngineEnabled then
+            queueObject(instance)
+        end
+    end)
+
+    connect(Workspace.DescendantRemoving, function(instance)
+        Runtime.Queued[instance] = nil
+        restoreInstance(instance)
+    end)
+
+    task.spawn(function()
+        while Runtime.Alive do
+            processQueue(70)
+            task.wait(0.08)
+        end
+    end)
+
+    task.spawn(function()
+        while Runtime.Alive do
+            updateNetwork()
+            updateAdaptive()
+            updateMonitor()
+            task.wait(1)
+        end
+    end)
+
+    if Config.EngineEnabled then
+        applyLighting()
+        refreshAll()
     end
+
+    notify("OBSIDIAN", "Version " .. VERSION .. " initialized.")
 end
 
-connect(OButton.Activated, toggleMain)
-
-local function loadRayfield()
-    local source = game:HttpGet("https://sirius.menu/rayfield")
-    assert(type(source) == "string" and #source > 0, "Rayfield source is empty")
-
-    local loader = loadstring(source)
-    assert(type(loader) == "function", "loadstring unavailable")
-
-    local library = loader()
-    assert(type(library) == "table", "Rayfield failed to initialize")
-
-    return library
-end
-
-local loadOk, Rayfield = pcall(loadRayfield)
-
-if not loadOk or not Rayfield then
+local ok, err = pcall(start)
+if not ok then
     cleanup()
-    error("[OBSIDIAN] Rayfield load failed: " .. tostring(Rayfield))
+    warn("[OBSIDIAN] Initialization failed: " .. tostring(err))
 end
 
-Runtime.Rayfield = Rayfield
-
-local windowOk, Window = pcall(function()
-    return Rayfield:CreateWindow({
-        Name = "OBSIDIAN",
-        Icon = 0,
-        LoadingTitle = "OBSIDIAN",
-        LoadingSubtitle = "Performance Control System",
-        ShowText = "O",
-        Theme = "Dark",
-        ToggleUIKeybind = "K",
-        DisableRayfieldPrompts = true,
-        DisableBuildWarnings = false,
-        ConfigurationSaving = {
-            Enabled = false
-        }
-    })
-end)
-
-if not windowOk or not Window then
-    cleanup()
-    error("[OBSIDIAN] Rayfield window creation failed: " .. tostring(Window))
-end
-
-Runtime.Window = Window
-
-local function notify(title, content)
-    pcall(function()
-        Rayfield:Notify({
-            Title = title,
-            Content = content,
-            Duration = 4
-        })
-    end)
-end
-
-local function createTab(name)
-    local ok, tab = pcall(function()
-        return Window:CreateTab(name)
-    end)
-
-    if not ok then
-        warn("[OBSIDIAN] Tab creation failed: " .. name)
-        return nil
-    end
-
-    return tab
-end
-
-local function createButton(tab, name, callback)
-    if not tab then
-        return
-    end
-
-    pcall(function()
-        tab:CreateButton({
-            Name = name,
-            Callback = callback
-        })
-    end)
-end
-
-local function createLabel(tab, value)
-    if not tab then
-        return
-    end
-
-    pcall(function()
-        tab:CreateLabel(value)
-    end)
-end
-
-local function createSection(tab, value)
-    if not tab then
-        return
-    end
-
-    pcall(function()
-        tab:CreateSection(value)
-    end)
-end
-
-local Home = createTab("Home")
-local Performance = createTab("Performance")
-local Network = createTab("Network")
-local FPSTab = createTab("FPS")
-local MonitorTab = createTab("Monitor")
-local Settings = createTab("Settings")
-
-local sliders = {}
-
-if Home then
-    createSection(Home, "Game Detection")
-    createLabel(Home, "Detected: " .. (IsBloxFruits and "Blox Fruits" or "Universal Roblox"))
-    createLabel(Home, "Universe ID: " .. tostring(game.GameId))
-    createLabel(Home, "Place ID: " .. tostring(game.PlaceId))
-    createLabel(Home, "Profile: " .. Config.Profile)
-
-    createSection(Home, "Profiles")
-
-    createButton(Home, "Blox Fruits Profile", function()
-        setProfile("BloxFruits")
-        notify("OBSIDIAN", "Blox Fruits profile applied.")
-    end)
-
-    createButton(Home, "Universal Profile", function()
-        setProfile("Universal")
-        notify("OBSIDIAN", "Universal profile applied.")
-    end)
-
-    createButton(Home, "Strong Profile", function()
-        setProfile("Strong")
-    end)
-
-    createButton(Home, "Maximum Profile", function()
-        setProfile("Maximum")
-    end)
-end
-
-if Performance then
-    createSection(Performance, "Performance Engine")
-
-    pcall(function()
-        Performance:CreateToggle({
-            Name = "Enable Engine",
-            CurrentValue = true,
-            Callback = function(value)
-                Config.EngineEnabled = value
-
-                if value then
-                    if Runtime.InitialScanComplete then
-                        refreshTracked()
-                    else
-                        initialScan()
-                    end
-                else
-                    restoreAll()
-                end
-            end
-        })
-    end)
-
-    pcall(function()
-        Performance:CreateToggle({
-            Name = "Adaptive Optimization",
-            CurrentValue = true,
-            Callback = function(value)
-                Config.Adaptive = value
-
-                if not value then
-                    Config.AdaptiveScale = 1
-                    refreshTracked()
-                end
-            end
-        })
-    end)
-
-    createSection(Performance, "Quality Controls")
-
-    local function makeSlider(name, initial, callback)
-        local ok, slider = pcall(function()
-            return Performance:CreateSlider({
-                Name = name,
-                Range = {0, 100},
-                Increment = 5,
-                CurrentValue = initial,
-                Suffix = "%",
-                Callback = callback
-            })
-        end)
-
-        if ok then
-            return slider
-        end
-
-        warn("[OBSIDIAN] Slider creation failed: " .. name)
-        return nil
-    end
-
-    sliders.Effects = makeSlider("Effects", Config.Effects, function(value)
-        Config.Effects = value
-        refreshTracked()
-    end)
-
-    sliders.Shadows = makeSlider("Shadows", Config.Shadows, function(value)
-        Config.Shadows = value
-        refreshTracked()
-    end)
-
-    sliders.Textures = makeSlider("Textures", Config.Textures, function(value)
-        Config.Textures = value
-        refreshTracked()
-    end)
-
-    sliders.Particles = makeSlider("Particles", Config.Particles, function(value)
-        Config.Particles = value
-        refreshTracked()
-    end)
-
-    createButton(Performance, "Reset Game Profile", function()
-        setProfile(IsBloxFruits and "BloxFruits" or "Universal")
-
-        for name, slider in pairs(sliders) do
-            local value = Config[name]
-
-            if slider and type(slider.Set) == "function" then
-                pcall(function()
-                    slider:Set(value)
-                end)
-            end
-        end
-    end)
-end
-
-if Network then
-    createSection(Network, "Network Diagnostics")
-
-    pcall(function()
-        Network:CreateToggle({
-            Name = "Network Monitor",
-            CurrentValue = true,
-            Callback = function(value)
-                Config.NetworkMonitor = value
-                if not value then
-                    Runtime.NetworkStatus = "Disabled"
-                end
-            end
-        })
-    end)
-
-    createLabel(Network, "Measures Roblox connection latency.")
-    createLabel(Network, "Does not generate artificial network traffic.")
-    createLabel(Network, "Cannot change ISP routing or server distance.")
-end
-
-if FPSTab then
-    createSection(FPSTab, "FPS Limit")
-
-    pcall(function()
-        FPSTab:CreateDropdown({
-            Name = "FPS Mode",
-            Options = {"90", "120", "Unlimited"},
-            CurrentOption = {"120"},
-            MultipleOptions = false,
-            Callback = function(value)
-                if type(value) == "table" then
-                    value = value[1]
-                end
-
-                if value then
-                    setFPS(value)
-                end
-            end
-        })
-    end)
-
-    createLabel(FPSTab, "Unlimited requests a high cap, not guaranteed unlimited FPS.")
-end
-
-if MonitorTab then
-    createSection(MonitorTab, "Live Monitor")
-
-    pcall(function()
-        MonitorTab:CreateToggle({
-            Name = "Show Monitor",
-            CurrentValue = true,
-            Callback = setMonitorVisible
-        })
-    end)
-
-    createLabel(MonitorTab, "Position: Fixed Top Left")
-    createLabel(MonitorTab, "Main O icon is independent.")
-end
-
-if Settings then
-    createSection(Settings, "System")
-
-    createButton(Settings, "Restore Original Settings", function()
-        Config.EngineEnabled = false
-        restoreAll()
-        notify("OBSIDIAN", "Original local properties restored.")
-    end)
-
-    createButton(Settings, "Re-enable Engine", function()
-        Config.EngineEnabled = true
-
-        if Runtime.InitialScanComplete then
-            refreshTracked()
-        else
-            initialScan()
-        end
-    end)
-
-    createButton(Settings, "Unload OBSIDIAN", cleanup)
-
-    createLabel(Settings, "Session-only configuration")
-    createLabel(Settings, "Automatic game detection enabled")
-end
-
-connect(Workspace.DescendantAdded, function(object)
-    if not Runtime.Alive or not Config.EngineEnabled then
-        return
-    end
-
-    if Runtime.Tracked[object] then
-        return
-    end
-
-    Runtime.Tracked[object] = true
-
-    task.defer(function()
-        if Runtime.Alive and Config.EngineEnabled and object.Parent then
-            safe(optimizeObject, object)
-        end
-    end)
-end)
-
-connect(Workspace.DescendantRemoving, function(object)
-    Runtime.Tracked[object] = nil
-    restoreObject(object)
-end)
-
-local frameCount = 0
-local elapsed = 0
-local frameSum = 0
-local sampleCount = 0
-
-local function updateOverlay()
-    FPSLabel.Text = "FPS: " .. tostring(Runtime.FPS)
-    PingLabel.Text = "PING: " .. tostring(Runtime.Ping)
-
-    FrameLabel.Text = string.format(
-        "FRAME: %.2f ms",
-        Runtime.FrameTime
-    )
-
-    NetworkLabel.Text = "NET: " .. Runtime.NetworkStatus
-end
-
-connect(RunService.Heartbeat, function(dt)
-    if not Runtime.Alive then
-        return
-    end
-
-    frameCount += 1
-    elapsed += dt
-    frameSum += dt
-    sampleCount += 1
-
-    if elapsed >= 1 then
-        Runtime.FPS = math.floor(frameCount / elapsed + 0.5)
-
-        Runtime.FrameTime = sampleCount > 0
-            and (frameSum / sampleCount) * 1000
-            or 0
-
-        frameCount = 0
-        elapsed = 0
-        frameSum = 0
-        sampleCount = 0
-
-        updateNetwork()
-        adaptiveUpdate()
-        updateOverlay()
+safeCall(function()
+    if type(getgenv) == "function" then
+        getgenv().OBSIDIAN_Shutdown = cleanup
     end
 end)
-
-setFPS(Config.FPSMode)
-initialScan()
-
-notify(
-    "OBSIDIAN v6.0",
-    (IsBloxFruits and "Blox Fruits" or "Universal Roblox")
-        .. " profile loaded."
-)
-
-print("[OBSIDIAN] v6.0 initialized")
-print("[OBSIDIAN] Profile: " .. Config.Profile)
-print("[OBSIDIAN] Universe: " .. tostring(game.GameId))
-print("[OBSIDIAN] Place: " .. tostring(game.PlaceId))
